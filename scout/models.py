@@ -91,6 +91,15 @@ class Idea:
     tradable: bool = True      # False in watchlist mode
     underlying_price: float | None = None
     risk_budget_used: float = 0.0   # counts toward the total open risk cap
+    strategy_label: str = ""
+    asset_type: str = ""            # "ETF" | "Single stock"
+    earnings: str = ""
+    timing: list = field(default_factory=list)
+    max_entry: float | None = None  # don't pay more than this (per share)
+    max_profit: float | None = None # dollars, whole position; None = open-ended
+    breakeven: float | None = None  # underlying price at expiry
+    expected_move: float | None = None   # 1 s.d. underlying move to expiry ($)
+    reward_risk: float | None = None
 
     def to_json(self) -> dict:
         d = asdict(self)

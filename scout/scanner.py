@@ -1,16 +1,26 @@
-"""One scan: VIX -> trend per symbol -> option chain -> filters -> rank -> size.
+"""One scan, run the way an options desk would triage a book of names:
 
-Hard rules enforced here:
-- stale or missing data => no recommendation (watchlist mode: labelled, not tradable)
-- no VIX => no ideas; VIX above the limit => no new long options
-- never pad the list: fewer than max_ideas (or zero) is a normal outcome
+  1. Market: VIX present and fresh (no VIX = no ideas); regime decides what's allowed.
+  2. Each name: trend (price vs SMA20/SMA50) and momentum; skip if no trend or if the
+     move is already stretched (don't chase).
+  3. Events: known earnings date, plus a term-structure check (a volatility bump in an
+     expiry usually means earnings or another event). Don't hold long premium through it.
+  4. Volatility: implied vs realized. Cheap -> buy the call/put outright. Rich -> debit
+     spread (sell a further strike to give back the rich premium). Too rich -> no trade.
+  5. Liquidity and price: OI, volume, bid/ask, quote age; size to the per-trade risk limit.
+  6. Rank by a score, cap per name and in total. Never pad the list.
+
+Hard rules enforced here: stale or missing data => no recommendation (watchlist mode:
+labelled, not tradable); no 0DTE; nothing is ever sent to a broker.
 """
 from __future__ import annotations
 
 import math
+import threading
 from collections import Counter
-from dataclasses import dataclass
-from datetime import datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import date, datetime
 
 from . import analysis, filters as F
 from .clock import age_minutes, days_to_expiry, is_regular_session, now_ny
@@ -29,9 +39,26 @@ class Candidate:
     key: str
     symbol: str
     strategy: str
-    limit: float           # debit (long) or credit (spread), per share
-    width: float | None
+    limit: float           # debit (long / debit spread) or credit (credit spread), per share
+    width: float | None    # set only for credit spreads (sizing uses width - credit)
     build: callable        # (contracts, max_loss) -> Idea
+
+
+@dataclass
+class Ctx:
+    """Everything known about one underlying when its contracts are judged."""
+    sym: str
+    side: str
+    price: float
+    s20: float
+    s50: float
+    rv: float
+    ret20: float | None
+    ext: float | None
+    etf: bool
+    earnings: object        # date | None | "unknown"
+    events: dict = field(default_factory=dict)
+    atm_ivs: dict = field(default_factory=dict)
 
 
 def max_age_for(mode: str, rules: Rules) -> float:
@@ -45,27 +72,15 @@ def _clip(x: float) -> float:
     return max(0.0, min(1.0, x))
 
 
-def score_long(c: OptionContract, rules: Rules, dte: int, ivrv: float,
-               price: float, s20: float, s50: float) -> tuple[float, dict]:
-    mid_d = (rules.min_delta + rules.max_delta) / 2
-    half = max((rules.max_delta - rules.min_delta) / 2, 1e-6)
-    parts = {
-        "delta": _clip(1 - abs(abs(c.delta) - mid_d) / half),
-        "iv/rv": _clip((rules.max_iv_to_realized - ivrv) / max(rules.max_iv_to_realized - 0.8, 0.1)),
-        "spread": _clip(1 - (c.spread_pct_of_mid() or 99) / rules.max_spread_pct_of_mid),
-        "liquidity": 0.5 * _clip(math.log10(max(c.open_interest, 1)) / 4)
-                     + 0.5 * _clip(math.log10(max(c.volume, 1)) / 3.5),
-        "dte": _clip(1 - abs(dte - 30) / 20),
-        "trend": _clip((abs(price / s20 - 1) + abs(s20 / s50 - 1)) / 0.04),
-    }
-    w = {"delta": 0.20, "iv/rv": 0.20, "spread": 0.20, "liquidity": 0.15, "dte": 0.10, "trend": 0.15}
-    return round(100 * sum(parts[k] * w[k] for k in w), 1), parts
-
-
 def fmt_exp(d) -> str:
     return d.strftime("%b %d %Y")
 
 
+def _money(x: float) -> str:
+    return f"${x:,.2f}"
+
+
+# ---------------------------------------------------------------------------------
 def run_scan(mode: str, provider, vix_source, rules: Rules, open_risk: float = 0.0,
              now: datetime | None = None, held_keys: set[str] | None = None) -> ScanResult:
     now = now or now_ny()
@@ -73,11 +88,9 @@ def run_scan(mode: str, provider, vix_source, rules: Rules, open_risk: float = 0
     res = ScanResult(mode=mode, started=now)
     provider.begin_scan()
     counts: Counter = Counter()
-    max_age = max_age_for(mode, rules)
-
     try:
-        _scan_body(mode, provider, vix_source, rules, open_risk, now, today, res, counts, max_age,
-                   held_keys or set())
+        _scan_body(mode, provider, vix_source, rules, open_risk, now, today, res, counts,
+                   max_age_for(mode, rules), held_keys or set())
     finally:
         res.rejections = dict(counts.most_common())
         res.stats = provider.stats
@@ -86,7 +99,6 @@ def run_scan(mode: str, provider, vix_source, rules: Rules, open_risk: float = 0
 
 
 def _scan_body(mode, provider, vix_source, rules, open_risk, now, today, res, counts, max_age, held_keys):
-    # ---- market hours (live only) -------------------------------------------
     if mode == LIVE:
         status = provider.market_open(today)
         if status is False or not is_regular_session(now):
@@ -94,8 +106,7 @@ def _scan_body(mode, provider, vix_source, rules, open_risk, now, today, res, co
                              "regular hours (9:30-16:00 ET, trading days).")
             return
 
-    # ---- VIX ------------------------------------------------------------------
-    allow_longs = True
+    # ---- 1. market / VIX --------------------------------------------------------------
     try:
         vix = vix_source.vix(want_intraday=(mode != WATCHLIST))
         vix_age = age_minutes(vix.as_of, now)
@@ -114,73 +125,50 @@ def _scan_body(mode, provider, vix_source, rules, open_risk, now, today, res, co
         _prices_only(provider, rules, now, max_age, res)   # keeps the 1% move alerts working
         return
     res.vix_regime = analysis.vix_regime(vix.value, rules.vix_low, rules.vix_high)
-    if vix.value > rules.vix_no_new_longs_above:
-        allow_longs = False
-        res.notes.append(f"VIX {vix.value:.1f} > {rules.vix_no_new_longs_above:g}: "
-                         "no new long options.")
-    if not allow_longs and not rules.credit_spreads.enabled:
-        return
+    allow_longs = vix.value <= rules.vix_no_new_longs_above
+    if not allow_longs:
+        res.notes.append(f"VIX {vix.value:.1f} > {rules.vix_no_new_longs_above:g}: no new outright "
+                         "long options; only debit spreads (defined, cheaper premium).")
+        if not rules.debit_spreads and not rules.credit_spreads.enabled:
+            return
 
-    # ---- per symbol -------------------------------------------------------------
+    # ---- 2-5. each name, in parallel ---------------------------------------------------
+    lock = threading.Lock()
     candidates: list[Candidate] = []
-    oldest = None
-    for sym in rules.symbols:
+    oldest: list = []
+    budget_hit = []
+
+    def work(sym: str):
+        local = Counter()
         info = {"symbol": sym}
-        res.symbols[sym] = info
         try:
-            q = provider.price(sym)
-            info["price"] = q.price
-            info["price_time"] = q.updated.isoformat()
-            age = age_minutes(q.updated, now)
-            if age is None or age > max_age:
-                info["status"] = "stale price"
-                res.errors.append(f"{sym}: price is stale (as of {q.updated:%Y-%m-%d %H:%M} ET); skipped.")
-                continue
-            oldest = q.updated if oldest is None or q.updated < oldest else oldest
-
-            candles = provider.daily_candles(sym, rules.candles_countback)
-            closes = list(candles.closes)
-            if candles.dates and candles.dates[-1] >= today:
-                closes = closes[:-1]          # use completed sessions only
-            if candles.dates and (today - candles.dates[-1]).days > rules.watchlist_max_age_days + 1:
-                info["status"] = "stale candles"
-                res.errors.append(f"{sym}: daily candles end {candles.dates[-1]}; skipped.")
-                continue
-            s20 = analysis.sma(closes, rules.sma_fast)
-            s50 = analysis.sma(closes, rules.sma_slow)
-            rv = analysis.realized_vol(closes, rules.realized_vol_days)
-            info.update(sma_fast=s20, sma_slow=s50, realized_vol=rv)
-            if s20 is None or s50 is None or rv is None:
-                info["status"] = "not enough history"
-                res.errors.append(f"{sym}: not enough daily history for SMA/realized vol.")
-                continue
-            side = analysis.direction(q.price, s20, s50)
-            info["direction"] = side
-            if side is None:
-                info["status"] = "no clear trend: no ideas"
-                continue
-            info["status"] = f"trend favours {side}s"
-
-            if allow_longs:
-                chain = provider.chain(sym, side, rules.chain_dte_targets,
-                                       tuple(rules.chain_delta_range))
-                res.contracts_seen += len(chain)
-                for c in F.filter_long(chain, rules, side, today, now, rv, max_age, counts):
-                    candidates.append(_long_candidate(c, mode, rules, today, rv, q.price,
-                                                      s20, s50, vix, res.vix_regime))
-            if rules.credit_spreads.enabled:
-                candidates.extend(_spread_candidates(provider, sym, side, mode, rules, today,
-                                                     now, max_age, counts, res, q.price,
-                                                     s20, s50, vix, res.vix_regime))
+            cands = _scan_symbol(sym, mode, provider, rules, now, today, max_age, vix, res.vix_regime,
+                                 allow_longs, local, info, budget_hit, res)
         except DataError as e:
             info["status"] = "data error"
-            res.errors.append(f"{sym}: {e}")
-    res.data_as_of = oldest
+            cands = []
+            with lock:
+                res.errors.append(f"{sym}: {e}")
+        with lock:
+            res.contracts_seen += info.pop("_seen", 0)
+            res.symbols[sym] = info
+            counts.update(local)
+            candidates.extend(cands)
+            if info.get("price_time_dt"):
+                oldest.append(info.pop("price_time_dt"))
 
-    # ---- rank, cap, size -------------------------------------------------------------
+    with ThreadPoolExecutor(max_workers=rules.workers) as pool:
+        list(pool.map(work, rules.symbols))
+    res.symbols = {s: res.symbols[s] for s in rules.symbols if s in res.symbols}
+    res.data_as_of = min(oldest) if oldest else None
+    if budget_hit:
+        res.notes.append(f"Credit budget of {rules.max_credits_per_scan:,} reached: "
+                         f"{len(budget_hit)} name(s) were not checked ({', '.join(sorted(budget_hit)[:12])}"
+                         f"{'...' if len(budget_hit) > 12 else ''}).")
+
+    # ---- 6. rank, cap, size --------------------------------------------------------------
     candidates.sort(key=lambda c: c.score, reverse=True)
     per_symbol: Counter = Counter()
-    chosen_risk = 0.0
     for cand in candidates:
         if cand.key in held_keys:
             counts[F.F_HELD] += 1
@@ -192,27 +180,32 @@ def _scan_body(mode, provider, vix_source, rules, open_risk, now, today, res, co
             counts[F.F_SYMBOL_CAP] += 1
             continue
         if cand.width is None:
-            size = long_option_size(cand.limit, rules, open_risk + chosen_risk)
+            size = long_option_size(cand.limit, rules, open_risk)
         else:
-            size = credit_spread_size(cand.limit, cand.width, rules, open_risk + chosen_risk)
+            size = credit_spread_size(cand.limit, cand.width, rules, open_risk)
         if size.contracts == 0:
             counts[F.F_TOTAL_RISK if size.reason.startswith("total") else F.F_SIZE] += 1
             continue
         idea = cand.build(size.contracts, size.max_loss)
+        idea.risk_budget_used = round(size.contracts * size.risk_per_contract, 2)
         res.ideas.append(idea)
         per_symbol[cand.symbol] += 1
-        idea.risk_budget_used = round(size.contracts * size.risk_per_contract, 2)
-        chosen_risk += idea.risk_budget_used
 
-    if not res.ideas and not res.errors:
+    if res.ideas:
+        total = sum(i.risk_budget_used for i in res.ideas)
+        room = max(0.0, rules.max_total_open_risk - open_risk)
+        if total > room:
+            res.notes.append(
+                f"These {len(res.ideas)} ideas together would risk {_money(total)}; your total open "
+                f"risk cap leaves room for {_money(room)}. Pick the best ones; don't take them all.")
+    elif not res.errors:
         if counts.get(F.F_SIZE):
             res.notes.append(
-                f"{counts[F.F_SIZE]} contract(s) passed every filter but one contract costs more "
-                f"than the ${rules.max_risk_per_trade:,.0f} per-trade risk limit "
-                f"({rules.max_risk_per_trade_pct:g}% of ${rules.account_size:,.0f}). "
-                "Check account_size in rules.toml.")
+                f"{counts[F.F_SIZE]} trade(s) passed every filter but even 1 contract risks more than "
+                f"the {_money(rules.max_risk_per_trade)} per-trade limit "
+                f"({rules.max_risk_per_trade_pct:g}% of {_money(rules.account_size)}).")
         else:
-            res.notes.append("No contract passed all rules. That is a valid answer: no trade.")
+            res.notes.append("No trade passed all rules. That is a valid answer: no trade.")
 
 
 def _prices_only(provider, rules, now, max_age, res) -> None:
@@ -232,54 +225,391 @@ def _prices_only(provider, rules, now, max_age, res) -> None:
             info["status"] = "stale price"
 
 
-def _long_candidate(c: OptionContract, mode, rules, today, rv, price, s20, s50, vix, regime) -> Candidate:
+# ---------------------------------------------------------------------------------
+def _scan_symbol(sym, mode, provider, rules, now, today, max_age, vix, regime, allow_longs,
+                 counts, info, budget_hit, res) -> list[Candidate]:
+    q = provider.price(sym)
+    info["price"] = q.price
+    info["price_time"] = q.updated.isoformat()
+    age = age_minutes(q.updated, now)
+    if age is None or age > max_age:
+        info["status"] = "stale price"
+        raise DataError(f"price is stale (as of {q.updated:%Y-%m-%d %H:%M} ET); skipped")
+    info["price_time_dt"] = q.updated
+
+    candles = provider.daily_candles(sym, rules.candles_countback)
+    closes = list(candles.closes)
+    if candles.dates and candles.dates[-1] >= today:
+        closes = closes[:-1]          # completed sessions only
+    if candles.dates and (today - candles.dates[-1]).days > rules.watchlist_max_age_days + 1:
+        info["status"] = "stale candles"
+        raise DataError(f"daily candles end {candles.dates[-1]}; skipped")
+    s20 = analysis.sma(closes, rules.sma_fast)
+    s50 = analysis.sma(closes, rules.sma_slow)
+    rv = analysis.realized_vol(closes, rules.realized_vol_days)
+    info.update(sma_fast=s20, sma_slow=s50, realized_vol=rv)
+    if s20 is None or s50 is None or rv is None or rv <= 0:
+        info["status"] = "not enough history"
+        return []
+    ret20 = analysis.pct_change(closes, 20)
+    ext = analysis.extension(q.price, s20, rv)
+    info.update(ret20=ret20, extension=ext)
+
+    side = analysis.direction(q.price, s20, s50)
+    info["direction"] = side
+    if side is None:
+        info["status"] = "no clear trend"
+        return []
+    if ext is not None and ((side == "call" and ext > rules.max_extension)
+                            or (side == "put" and ext < -rules.max_extension)):
+        info["status"] = f"{'up' if side == 'call' else 'down'}trend but stretched: wait for a pullback"
+        return []
+
+    etf = sym in rules.etfs
+    earn = None
+    if not etf and rules.avoid_earnings and hasattr(provider, "earnings"):
+        earn = provider.earnings(sym, today)
+    info["earnings"] = (earn.isoformat() if isinstance(earn, date) else
+                        "n/a (ETF)" if etf else "unknown" if earn == "unknown" else "none scheduled")
+
+    if provider.stats.credits >= rules.max_credits_per_scan:
+        info["status"] = "skipped: credit budget reached"
+        budget_hit.append(sym)
+        return []
+
+    chain = provider.chain(sym, side, rules.chain_dte_targets, tuple(rules.chain_delta_range))
+    info["_seen"] = info.get("_seen", 0) + len(chain)
+    ctx = Ctx(sym, side, q.price, s20, s50, rv, ret20, ext, etf, earn)
+    ctx.atm_ivs = analysis.atm_iv_by_expiry(chain)
+    ctx.events = analysis.event_flags(ctx.atm_ivs, today, rules.event_forward_vol_ratio)
+    if ctx.atm_ivs:
+        near30 = min(ctx.atm_ivs, key=lambda e: abs((e - today).days - 30))
+        info["atm_iv"] = ctx.atm_ivs[near30]
+        info["iv_rv"] = ctx.atm_ivs[near30] / rv
+    if any(ctx.events.values()):
+        first = min(e for e, f in ctx.events.items() if f)
+        info["event"] = f"vol bump by {first.isoformat()}"
+    info["status"] = f"{'up' if side == 'call' else 'down'}trend: checked {len(chain)} contracts"
+
+    out = []
+    for c in chain:
+        cand = _judge_long_leg(c, chain, ctx, mode, rules, today, now, max_age, vix, regime,
+                               allow_longs, counts)
+        if cand:
+            out.append(cand)
+    if rules.credit_spreads.enabled:
+        out.extend(_credit_spread_candidates(provider, ctx, mode, rules, today, now, max_age,
+                                             counts, res, vix, regime))
+    return out
+
+
+def _event_blocks(ctx: Ctx, expiration: date, rules: Rules) -> bool:
+    if not rules.avoid_earnings:
+        return False
+    if isinstance(ctx.earnings, date) and ctx.earnings <= expiration:
+        return True
+    return bool(ctx.events.get(expiration))
+
+
+def _judge_long_leg(c, chain, ctx, mode, rules, today, now, max_age, vix, regime, allow_longs,
+                    counts) -> Candidate | None:
+    reason = F.check_base(c, rules, ctx.side, today, now, max_age)
+    if reason:
+        # contracts in the sold-leg delta range are expected here; don't count them as rejects
+        if not (reason == F.F_DELTA and c.delta is not None and abs(c.delta) < rules.min_delta):
+            counts[reason] += 1
+        return None
+    if _event_blocks(ctx, c.expiration, rules):
+        counts[F.F_EVENT] += 1
+        return None
+    if c.iv is None:
+        counts[F.F_IVRV] += 1
+        return None
+    ratio = c.iv / ctx.rv
+    options = []
+    long_ok = allow_longs and ratio <= rules.max_iv_to_realized + F.EPS
+    if long_ok:
+        options.append(_long_candidate(c, ctx, mode, rules, today, vix, regime, ratio))
+    if rules.debit_spreads and ratio <= rules.spread_max_iv_to_realized + F.EPS:
+        sp = _best_debit_spread(c, chain, ctx, mode, rules, today, now, max_age, vix, regime, ratio)
+        if sp:
+            options.append(sp)
+        elif not long_ok:
+            counts[F.F_NO_SPREAD] += 1
+            return None
+    if not options:
+        counts[F.F_RICH if ratio > rules.max_iv_to_realized else F.F_IVRV] += 1
+        return None
+    # Prefer a structure that fits the per-trade budget, then the higher score.
+    fits = [o for o in options if long_option_size(o.limit, rules).contracts > 0]
+    pool = fits or options
+    return max(pool, key=lambda o: o.score)
+
+
+# ---- scoring -----------------------------------------------------------------------------
+def _trend_score(ctx: Ctx) -> float:
+    sep = (abs(ctx.price / ctx.s20 - 1) + abs(ctx.s20 / ctx.s50 - 1)) / 0.04
+    mom = 0.5
+    if ctx.ret20 is not None:
+        typical = ctx.rv * math.sqrt(20 / 252)
+        signed = ctx.ret20 if ctx.side == "call" else -ctx.ret20
+        mom = _clip(0.5 + signed / (2 * typical)) if typical > 0 else 0.5
+    return 0.5 * _clip(sep) + 0.5 * mom
+
+
+def _liq_score(contracts, rules) -> float:
+    oi = min(c.open_interest or 0 for c in contracts)
+    vol = min(c.volume or 0 for c in contracts)
+    sp = max(c.spread_pct_of_mid() or 99 for c in contracts)
+    return (0.35 * _clip(math.log10(max(oi, 1)) / 4) + 0.25 * _clip(math.log10(max(vol, 1)) / 3.5)
+            + 0.40 * _clip(1 - sp / rules.max_spread_pct_of_mid))
+
+
+def _breakeven_score(needed_pct: float, em_pct: float) -> float:
+    if em_pct <= 0:
+        return 0.0
+    return _clip(1 - (needed_pct / em_pct) / 1.5)
+
+
+def score_long(c: OptionContract, rules: Rules, dte: int, ivrv: float,
+               price: float, s20: float, s50: float) -> tuple[float, dict]:
+    """Kept for compatibility with the original single-strategy scanner and tests."""
+    ctx = Ctx(c.underlying, c.side, price, s20, s50, c.iv / ivrv if ivrv else 0.2, None, None,
+              True, None)
+    return _score_long_parts(c, ctx, rules, dte, ivrv)
+
+
+def _score_long_parts(c, ctx, rules, dte, ratio):
+    mid_d = (rules.min_delta + rules.max_delta) / 2
+    half = max((rules.max_delta - rules.min_delta) / 2, 1e-6)
+    prem = c.fair_mid()
+    be = c.strike + prem if c.side == "call" else c.strike - prem
+    needed = abs(be - ctx.price) / ctx.price
+    em = ctx.rv * math.sqrt(max(dte, 1) / 365)
+    parts = {
+        "trend": _trend_score(ctx),
+        "vol edge": _clip((rules.max_iv_to_realized - ratio) / max(rules.max_iv_to_realized - 0.8, 0.1)),
+        "payoff": _breakeven_score(needed, em),
+        "liquidity": _liq_score([c], rules),
+        "dte": _clip(1 - abs(dte - 30) / 20),
+        "delta": _clip(1 - abs(abs(c.delta) - mid_d) / half),
+    }
+    w = {"trend": .25, "vol edge": .20, "payoff": .20, "liquidity": .15, "dte": .10, "delta": .10}
+    return round(100 * sum(parts[k] * w[k] for k in w), 1), parts
+
+
+# ---- idea builders -------------------------------------------------------------------------
+def _common_lines(ctx: Ctx, rules: Rules, vix, regime) -> list[str]:
+    arrow = ">" if ctx.side == "call" else "<"
+    bias = "Bullish" if ctx.side == "call" else "Bearish"
+    mom = f"; {ctx.ret20:+.1%} over 20 days" if ctx.ret20 is not None else ""
+    ext = (f"; {abs(ctx.ext):.1f} typical moves from SMA{rules.sma_fast} (not stretched)"
+           if ctx.ext is not None else "")
+    return [f"{bias}: price {ctx.price:.2f} {arrow} SMA{rules.sma_fast} {ctx.s20:.2f} {arrow} "
+            f"SMA{rules.sma_slow} {ctx.s50:.2f}{mom}{ext}",
+            f"Market: VIX {vix.value:.1f} ({regime})"]
+
+
+def _event_line(ctx: Ctx, expiration: date) -> tuple[str, str]:
+    if ctx.etf:
+        return "ETF: no earnings. Watch scheduled macro events (CPI, Fed).", "ETF (no earnings)"
+    if isinstance(ctx.earnings, date):
+        return (f"Earnings {ctx.earnings:%b %d} is after expiry {expiration:%b %d}; no earnings risk "
+                "in this trade", f"next {ctx.earnings:%b %d}")
+    if ctx.earnings is None:
+        return "No earnings scheduled before expiry", "none scheduled"
+    return ("Earnings date not available on your data plan; option prices show no event bump "
+            "before expiry. VERIFY the earnings date in Fidelity before trading",
+            "NOT VERIFIED: check")
+
+
+def _timing(mode: str, limit: float, max_entry: float, lv, label: str, ctx: Ctx, expiration) -> list[str]:
+    if mode == WATCHLIST:
+        first = ("Next session: get a live quote in Fidelity after 9:45 ET. Only consider it if the "
+                 f"stock is still near {ctx.price:.2f} and the trend still holds; recompute the limit "
+                 "from the live bid/ask.")
+    else:
+        first = (f"Enter during regular hours, ideally after 9:45 ET when spreads settle. Limit "
+                 f"{_money(limit)} (mid); don't pay more than {_money(max_entry)}. If not filled, "
+                 "don't chase: re-check on the next scan.")
+    return [
+        first,
+        f"Exit plan: take profit at {_money(lv.target)} {label}, stop at {_money(lv.stop)}, and close by "
+        f"{lv.time_exit_date:%b %d} at the latest (time exit), whichever comes first.",
+        "Before entering: Deloitte independence check and pre-clearance"
+        + ("" if ctx.etf else " (single stock: check the restricted entity list)") + ".",
+    ]
+
+
+def _max_entry(c_bid_ask: list[OptionContract], limit: float, rules: Rules, is_spread: bool) -> float:
+    natural = sum((c.ask if i == 0 else -c.bid) for i, c in enumerate(c_bid_ask)) if is_spread \
+        else c_bid_ask[0].ask
+    return round(max(limit, min(natural, limit * (1 + rules.max_chase_pct / 100))), 2)
+
+
+def _long_candidate(c, ctx, mode, rules, today, vix, regime, ratio) -> Candidate:
     dte = days_to_expiry(c.expiration, today)
-    ivrv = c.iv / rv
-    score, parts = score_long(c, rules, dte, ivrv, price, s20, s50)
+    score, parts = _score_long_parts(c, ctx, rules, dte, ratio)
     limit = round(c.fair_mid(), 2)
     lv = long_levels(limit, c.expiration, rules)
     tradable = mode != WATCHLIST
     kind = "Call" if c.side == "call" else "Put"
-    arrow = ">" if c.side == "call" else "<"
-    why = [
-        f"Trend: price {price:.2f} {arrow} SMA{rules.sma_fast} {s20:.2f} {arrow} SMA{rules.sma_slow} {s50:.2f}",
-        f"Delta {abs(c.delta):.2f} (rule {rules.min_delta:g}-{rules.max_delta:g})",
-        f"IV {c.iv:.1%} vs {rules.realized_vol_days}-day realized {rv:.1%} = {ivrv:.2f}x "
-        f"(max {rules.max_iv_to_realized:g}x)",
-        f"Spread {c.spread_pct_of_mid():.1f}% of mid; open interest {c.open_interest:,}; volume {c.volume:,}",
-        f"VIX {vix.value:.1f} ({regime})",
+    be = c.strike + limit if c.side == "call" else c.strike - limit
+    em = analysis.expected_move(ctx.price, ctx.rv, dte)
+    ev_line, ev_label = _event_line(ctx, c.expiration)
+    max_entry = _max_entry([c], limit, rules, False)
+    why = _common_lines(ctx, rules, vix, regime)[:1] + [
+        f"Volatility: IV {c.iv:.1%} vs {rules.realized_vol_days}-day realized {ctx.rv:.1%} = {ratio:.2f}x: "
+        f"options are {'cheap' if ratio < 1 else 'fairly priced'}, so buy the {kind.lower()} outright "
+        "(full upside, cost = max loss)",
+        f"Payoff: breakeven {be:.2f} at expiry ({(be / ctx.price - 1):+.1%}) vs a 1-s.d. expected move "
+        f"of +/-{em:.2f} ({em / ctx.price:.1%}) by {c.expiration:%b %d}",
+        ev_line,
+        f"Liquidity: bid/ask {c.spread_pct_of_mid():.1f}% of mid; open interest {c.open_interest:,}; "
+        f"volume {c.volume:,}",
+        _common_lines(ctx, rules, vix, regime)[1],
         "Score parts: " + ", ".join(f"{k} {v:.2f}" for k, v in parts.items()),
     ]
 
     def build(n: int, max_loss: float) -> Idea:
-        if tradable:
-            order = (f"Buy to Open {n} {c.underlying} {fmt_exp(c.expiration)} {c.strike:g} {kind}, "
-                     f"Limit ${limit:.2f}, Day")
-        else:
-            order = "Reference only: delayed data, not a tradable price. Get a live quote in Fidelity."
+        order = (f"Buy to Open {n} {c.underlying} {fmt_exp(c.expiration)} {c.strike:g} {kind}, "
+                 f"Limit ${limit:.2f}, Day" if tradable else
+                 "Reference only: delayed data, not a tradable price. Get a live quote in Fidelity.")
         return Idea(
             key=c.symbol, strategy=f"long_{c.side}", underlying=c.underlying, side=c.side,
             expiration=c.expiration, dte=dte,
             legs=[{"action": "BUY", "symbol": c.symbol, "side": c.side, "strike": c.strike}],
             limit_price=limit, contracts=n, max_loss=max_loss,
             target_price=lv.target, stop_price=lv.stop, time_exit_date=lv.time_exit_date,
-            delta=c.delta, iv_to_realized=round(ivrv, 2), spread_pct=round(c.spread_pct_of_mid(), 2),
+            delta=c.delta, iv_to_realized=round(ratio, 2), spread_pct=round(c.spread_pct_of_mid(), 2),
             open_interest=c.open_interest, volume=c.volume, score=score, why=why,
-            order_text=order, quote_time=c.updated, tradable=tradable,
-            underlying_price=price,
+            order_text=order, quote_time=c.updated, tradable=tradable, underlying_price=ctx.price,
+            strategy_label=f"Long {kind.lower()}", asset_type="ETF" if ctx.etf else "Single stock",
+            earnings=ev_label, timing=_timing(mode, limit, max_entry, lv, "(+%g%%)" % rules.target_pct,
+                                              ctx, c.expiration),
+            max_entry=max_entry, max_profit=None, breakeven=round(be, 2), expected_move=round(em, 2),
+            reward_risk=None,
         )
 
     return Candidate(score, c.symbol, c.underlying, f"long_{c.side}", limit, None, build)
 
 
-def _spread_candidates(provider, sym, trend_side, mode, rules, today, now, max_age, counts,
-                       res, price, s20, s50, vix, regime) -> list[Candidate]:
+def _best_debit_spread(long_leg, chain, ctx, mode, rules, today, now, max_age, vix, regime,
+                       ratio) -> Candidate | None:
+    """Buy `long_leg`, sell a further-out strike in the same expiry. Picks the sold strike
+    with the best score that meets min reward/risk and, if possible, fits the budget."""
+    shorts = [s for s in chain
+              if s.expiration == long_leg.expiration and s.side == long_leg.side and s.delta is not None
+              and rules.spread_short_delta_min - F.EPS <= abs(s.delta) <= rules.spread_short_delta_max + F.EPS
+              and ((s.strike > long_leg.strike) if s.side == "call" else (s.strike < long_leg.strike))
+              and F.liquid(s, rules, now, max_age)]
+    best = None
+    for s in shorts:
+        cand = _debit_spread_candidate(long_leg, s, ctx, mode, rules, today, vix, regime, ratio)
+        if cand is None:
+            continue
+        fits = long_option_size(cand.limit, rules).contracts > 0
+        key = (fits, cand.score)
+        if best is None or key > best[0]:
+            best = (key, cand)
+    return best[1] if best else None
+
+
+def _debit_spread_candidate(lg, sh, ctx, mode, rules, today, vix, regime, ratio) -> Candidate | None:
+    debit = round(lg.fair_mid() - sh.fair_mid(), 2)
+    width = abs(sh.strike - lg.strike)
+    if debit <= 0.05 or debit >= width:
+        return None
+    rr = (width - debit) / debit
+    if rr < rules.min_reward_risk:
+        return None
+    dte = days_to_expiry(lg.expiration, today)
+    kind = "Call" if lg.side == "call" else "Put"
+    be = lg.strike + debit if lg.side == "call" else lg.strike - debit
+    em = analysis.expected_move(ctx.price, ctx.rv, dte)
+    needed = abs(be - ctx.price) / ctx.price
+    saved = 1 - debit / lg.fair_mid()
+    p = rules
+    vol_edge = (0.5 + 0.5 * _clip((ratio - p.prefer_spread_above_iv_rv) /
+                                  max(p.spread_max_iv_to_realized - p.prefer_spread_above_iv_rv, 0.05))
+                if ratio >= p.prefer_spread_above_iv_rv else 0.3)
+    target_dist = abs(sh.strike - ctx.price) / ctx.price
+    parts = {
+        "trend": _trend_score(ctx),
+        "vol edge": vol_edge,
+        "payoff": 0.5 * _clip(rr / 3) + 0.25 * _breakeven_score(needed, em / ctx.price)
+                  + 0.25 * _clip(1 - (target_dist / max(em / ctx.price, 1e-6)) / 2),
+        "liquidity": _liq_score([lg, sh], rules),
+        "dte": _clip(1 - abs(dte - 30) / 20),
+        "delta": _clip(1 - abs(abs(lg.delta) - (p.min_delta + p.max_delta) / 2)
+                       / max((p.max_delta - p.min_delta) / 2, 1e-6)),
+    }
+    w = {"trend": .25, "vol edge": .20, "payoff": .20, "liquidity": .15, "dte": .10, "delta": .10}
+    score = round(100 * sum(parts[k] * w[k] for k in w), 1)
+    lv = long_levels(debit, lg.expiration, rules)
+    lv.target = round(min(lv.target, width * 0.95), 2)
+    tradable = mode != WATCHLIST
+    strikes = f"{lg.strike:g}/{sh.strike:g}"
+    ev_line, ev_label = _event_line(ctx, lg.expiration)
+    max_entry = _max_entry([lg, sh], debit, rules, True)
+    worst_sp = max(lg.spread_pct_of_mid() or 99, sh.spread_pct_of_mid() or 99)
+    why = _common_lines(ctx, rules, vix, regime)[:1] + [
+        f"Volatility: IV {lg.iv:.1%} vs {rules.realized_vol_days}-day realized {ctx.rv:.1%} = {ratio:.2f}x: "
+        f"options are {'rich' if ratio >= p.prefer_spread_above_iv_rv else 'fair'}, so sell the "
+        f"{sh.strike:g} {kind.lower()} against the {lg.strike:g} to cut the cost by {saved:.0%}",
+        f"Payoff: risk {_money(debit * 100)} per spread to make up to {_money((width - debit) * 100)} "
+        f"({rr:.1f}x) if {ctx.sym} is {'above' if lg.side == 'call' else 'below'} {sh.strike:g} at expiry; "
+        f"breakeven {be:.2f} ({(be / ctx.price - 1):+.1%}); 1-s.d. expected move +/-{em / ctx.price:.1%}",
+        ev_line,
+        f"Liquidity: worst leg bid/ask {worst_sp:.1f}% of mid; open interest "
+        f"{min(lg.open_interest, sh.open_interest):,}; volume {min(lg.volume, sh.volume):,}",
+        _common_lines(ctx, rules, vix, regime)[1],
+        "Score parts: " + ", ".join(f"{k} {v:.2f}" for k, v in parts.items()),
+    ]
+
+    def build(n: int, max_loss: float) -> Idea:
+        order = (f"Buy to Open {n} {lg.underlying} {fmt_exp(lg.expiration)} {strikes} {kind} Debit Spread, "
+                 f"Limit debit ${debit:.2f}, Day (Buy {lg.strike:g} {kind} / Sell {sh.strike:g} {kind})"
+                 if tradable else
+                 "Reference only: delayed data, not a tradable price. Get a live quote in Fidelity.")
+        return Idea(
+            key=f"{lg.symbol}/{sh.symbol}", strategy=f"{lg.side}_debit_spread", underlying=lg.underlying,
+            side=lg.side, expiration=lg.expiration, dte=dte,
+            legs=[{"action": "BUY", "symbol": lg.symbol, "side": lg.side, "strike": lg.strike},
+                  {"action": "SELL", "symbol": sh.symbol, "side": sh.side, "strike": sh.strike}],
+            limit_price=debit, contracts=n, max_loss=max_loss,
+            target_price=lv.target, stop_price=lv.stop, time_exit_date=lv.time_exit_date,
+            delta=lg.delta, iv_to_realized=round(ratio, 2), spread_pct=round(worst_sp, 2),
+            open_interest=min(lg.open_interest, sh.open_interest), volume=min(lg.volume, sh.volume),
+            score=score, why=why, order_text=order, quote_time=min(lg.updated, sh.updated),
+            tradable=tradable, underlying_price=ctx.price,
+            strategy_label=f"{kind} debit spread", asset_type="ETF" if ctx.etf else "Single stock",
+            earnings=ev_label,
+            timing=_timing(mode, debit, max_entry, lv, "(spread value)", ctx, lg.expiration),
+            max_entry=max_entry, max_profit=round((width - debit) * 100 * n, 2), breakeven=round(be, 2),
+            expected_move=round(em, 2), reward_risk=round(rr, 2),
+        )
+
+    return Candidate(score, f"{lg.symbol}/{sh.symbol}", lg.underlying, f"{lg.side}_debit_spread",
+                     debit, None, build)
+
+
+# ---- optional credit spreads (off by default) -------------------------------------------
+_SEEN_LOCK = threading.Lock()
+
+
+def _add_seen(res, n: int) -> None:
+    with _SEEN_LOCK:
+        res.contracts_seen += n
+
+
+def _credit_spread_candidates(provider, ctx, mode, rules, today, now, max_age, counts, res, vix, regime):
     """Bullish trend -> put credit spread; bearish -> call credit spread."""
     cs = rules.credit_spreads
-    side = "put" if trend_side == "call" else "call"
+    side = "put" if ctx.side == "call" else "call"
     targets = [t for t in rules.chain_dte_targets if cs.min_dte <= t <= cs.max_dte] or [cs.min_dte, cs.max_dte]
-    chain = provider.chain(sym, side, targets, (0.02, min(0.99, cs.short_delta_max + 0.02)))
-    res.contracts_seen += len(chain)
+    chain = provider.chain(ctx.sym, side, targets, (0.02, min(0.99, cs.short_delta_max + 0.02)))
+    _add_seen(res, len(chain))
     by_key = {(c.expiration, round(c.strike, 2)): c for c in chain}
     local: Counter = Counter()
     out = []
@@ -287,6 +617,9 @@ def _spread_candidates(provider, sym, trend_side, mode, rules, today, now, max_a
         reason = F.check_credit_short_leg(short, rules, side, today, now, max_age)
         if reason:
             local[reason] += 1
+            continue
+        if _event_blocks(ctx, short.expiration, rules):
+            local[F.F_EVENT] += 1
             continue
         wing_strike = short.strike - cs.width if side == "put" else short.strike + cs.width
         wing = by_key.get((short.expiration, round(wing_strike, 2)))
@@ -301,14 +634,13 @@ def _spread_candidates(provider, sym, trend_side, mode, rules, today, now, max_a
         if credit <= 0.05:
             local[F.F_CREDIT] += 1
             continue
-        out.append(_spread_candidate(short, wing, credit, side, mode, rules, today, price,
-                                     s20, s50, vix, regime))
+        out.append(_credit_candidate(short, wing, credit, side, ctx, mode, rules, today, vix, regime))
     for k, v in local.items():
-        counts["spread: " + k] += v
+        counts["credit spread: " + k] += v
     return out
 
 
-def _spread_candidate(short, wing, credit, side, mode, rules, today, price, s20, s50, vix, regime):
+def _credit_candidate(short, wing, credit, side, ctx, mode, rules, today, vix, regime):
     cs = rules.credit_spreads
     dte = days_to_expiry(short.expiration, today)
     lv = credit_levels(credit, short.expiration, rules)
@@ -320,30 +652,30 @@ def _spread_candidate(short, wing, credit, side, mode, rules, today, price, s20,
     parts = {
         "credit/width": _clip((credit / cs.width) / 0.33),
         "delta": _clip(1 - abs(abs(short.delta) - mid_d) / half),
-        "spread": _clip(1 - worst_sp / rules.max_spread_pct_of_mid),
-        "liquidity": 0.5 * _clip(math.log10(max(min(short.open_interest, wing.open_interest), 1)) / 4)
-                     + 0.5 * _clip(math.log10(max(min(short.volume, wing.volume), 1)) / 3.5),
+        "liquidity": _liq_score([short, wing], rules),
         "dte": _clip(1 - abs(dte - 35) / 15),
+        "trend": _trend_score(ctx),
     }
-    w = {"credit/width": 0.3, "delta": 0.2, "spread": 0.2, "liquidity": 0.2, "dte": 0.1}
+    w = {"credit/width": 0.3, "delta": 0.15, "liquidity": 0.2, "dte": 0.1, "trend": 0.25}
     score = round(100 * sum(parts[k] * w[k] for k in w), 1)
     strikes = f"{short.strike:g}/{wing.strike:g}"
-    why = [
-        f"Trend favours {'up' if side == 'put' else 'down'}side: sell {kind.lower()}s on the other side",
-        f"Short delta {abs(short.delta):.2f} (rule {cs.short_delta_min:g}-{cs.short_delta_max:g})",
-        f"Credit ${credit:.2f} on ${cs.width:g} wide = {credit / cs.width:.0%} of width",
+    ev_line, ev_label = _event_line(ctx, short.expiration)
+    why = _common_lines(ctx, rules, vix, regime)[:1] + [
+        f"Sell {kind.lower()}s on the side the trend is moving away from: short delta "
+        f"{abs(short.delta):.2f}",
+        f"Credit ${credit:.2f} on ${cs.width:g} wide = {credit / cs.width:.0%} of width; "
+        f"max loss {_money((cs.width - credit) * 100)} per spread",
+        ev_line,
         f"Worst leg spread {worst_sp:.1f}% of mid",
-        f"VIX {vix.value:.1f} ({regime})",
+        _common_lines(ctx, rules, vix, regime)[1],
         "Score parts: " + ", ".join(f"{k} {v:.2f}" for k, v in parts.items()),
     ]
 
     def build(n: int, max_loss: float) -> Idea:
-        if tradable:
-            order = (f"Sell to Open {n} {short.underlying} {fmt_exp(short.expiration)} {strikes} "
-                     f"{kind} Credit Spread, Limit credit ${credit:.2f}, Day "
-                     f"(Sell {short.strike:g} {kind} / Buy {wing.strike:g} {kind})")
-        else:
-            order = "Reference only: delayed data, not a tradable price. Get a live quote in Fidelity."
+        order = (f"Sell to Open {n} {short.underlying} {fmt_exp(short.expiration)} {strikes} "
+                 f"{kind} Credit Spread, Limit credit ${credit:.2f}, Day "
+                 f"(Sell {short.strike:g} {kind} / Buy {wing.strike:g} {kind})" if tradable else
+                 "Reference only: delayed data, not a tradable price. Get a live quote in Fidelity.")
         return Idea(
             key=f"{short.symbol}/{wing.symbol}", strategy=f"{side}_credit_spread",
             underlying=short.underlying, side=side, expiration=short.expiration, dte=dte,
@@ -354,7 +686,11 @@ def _spread_candidate(short, wing, credit, side, mode, rules, today, price, s20,
             delta=short.delta, iv_to_realized=None, spread_pct=round(worst_sp, 2),
             open_interest=min(short.open_interest, wing.open_interest),
             volume=min(short.volume, wing.volume), score=score, why=why, order_text=order,
-            quote_time=min(short.updated, wing.updated), tradable=tradable, underlying_price=price,
+            quote_time=min(short.updated, wing.updated), tradable=tradable, underlying_price=ctx.price,
+            strategy_label=f"{kind} credit spread", asset_type="ETF" if ctx.etf else "Single stock",
+            earnings=ev_label,
+            timing=_timing(mode, credit, credit, lv, "(cost to close)", ctx, short.expiration),
+            max_entry=None, max_profit=round(credit * 100 * n, 2), reward_risk=round(credit / (cs.width - credit), 2),
         )
 
     return Candidate(score, f"{short.symbol}/{wing.symbol}", short.underlying, f"{side}_credit_spread",

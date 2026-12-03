@@ -1,14 +1,15 @@
 # Options Scout
 
-A local web app that scans SPY / QQQ / IWM options and shows **up to 5** call or
-put ideas with the reasoning behind each one, plus browser alerts. You review each
+A local web app that scans about 60 liquid US stocks and ETFs and shows **up to 10**
+option ideas (long calls/puts and call/put debit spreads) with a thesis, timing,
+limit price, size, exits and score for each one, plus browser alerts. You review each
 idea and, if you choose, enter it **by hand in Fidelity**.
 
 - **It never places orders, never logs in to a broker, never automates a broker website.**
 - **Ideas are not financial advice.** The rules in `rules.toml` are untested starting guesses.
 - **Before any trade: complete Deloitte independence checks and pre-clearance.**
 
-Stale or missing data means no recommendation, and the list is never padded to 5.
+Stale or missing data means no recommendation, and the list is never padded.
 "NO TRADE" is a normal result.
 
 ---
@@ -96,7 +97,7 @@ Click **Settings** at the top of the page. Changed fields are highlighted, and t
 the resulting dollar risk per trade and total. **Save** writes to `rules.toml` and keeps its
 comments; the old file is saved as `scout_data/rules.backup.toml`. **Save & rescan** also starts
 a scan (still limited to one every 30 s). Invalid values and anything that would break a
-hard rule are refused and nothing is written: for example, more than 5 ideas, refresh under
+hard rule are refused and nothing is written: for example, more than 10 ideas, refresh under
 30 s, watchlist data older than 4 days, or 0DTE. You can still edit `rules.toml` in a text
 editor; the change applies on the next scan.
 
@@ -121,7 +122,7 @@ stop hit, time exit, or **not monitored** when there is no fresh quote.
 
 | Plan | Credits | Data freshness | Works with |
 |---|---|---|---|
-| Free Forever | 100 / day | last closed session | `--watchlist` (about 1 scan a day: a scan costs 6 credits plus 1 per option contract returned) |
+| Free Forever | 100 / day | last closed session | `--watchlist` with a **short** symbol list only (see below) |
 | Starter Trial (30 days, then Free) | 10,000 / day | last closed session | `--watchlist` |
 | Starter (paid) | 10,000 / day | options 15 min delayed, stock prices real-time | live mode, but quotes arrive about 15 minutes old, close to the 20-minute limit |
 | Trader (paid) | 100,000 / day | real-time options (OPRA) | live mode as intended |
@@ -133,9 +134,14 @@ Your new account is on the **Starter Trial**. In live mode it will (correctly) s
 **One IP at a time:** Market Data blocks an account for about 5 minutes when requests
 come from a new IP address (HTTP 403). The app shows the error and makes no recommendation.
 
-**Credits per scan** are shown on the page. A scan costs about 1 credit per stock call
-plus 1 credit per option contract returned. The `[data]` section of `rules.toml` keeps
-the chain small (3 expirations, delta 0.30-0.65, only the side the trend points to).
+**Credits per scan** are shown on the page. A scan costs 1 credit per stock request
+(price and daily candles for each symbol) plus 1 credit per option contract returned.
+With the default ~60 symbols, expect roughly **1,500-3,000 credits per scan**: fine on the
+10,000/day trial (a few Refreshes a day), far too much for the Free plan's 100/day. On
+Free, cut `symbols` in Settings down to 3-5 names. `max_credits_per_scan` (default 4000)
+stops fetching option chains once a scan has used that many credits; the page says which
+symbols were skipped. The `[data]` section keeps chains small (3 expirations, delta
+0.15-0.65, only the side the trend points to, and only for trending symbols).
 
 ## VIX
 
@@ -147,26 +153,45 @@ Live mode requires a VIX reading less than 30 minutes old. **No usable VIX = no 
 
 ## How an idea is picked
 
-1. VIX must be present and fresh. Above 30: no new long options.
-2. Trend per symbol from completed daily closes: price > SMA20 > SMA50 means calls;
-   price < SMA20 < SMA50 means puts; otherwise no ideas for that symbol.
-3. Option filters (each contract counted under the first filter it fails, shown on the page):
-   DTE 14-45, |delta| 0.35-0.60, has bid/ask, quote at most 20 min old, open interest 500+,
-   volume 100+, bid/ask spread at most 8% of mid, IV / 20-day realized vol at most 1.4.
-4. Score (0-100, a heuristic, untested): delta near the middle of the range,
-   low IV/realized, tight spread, liquidity, DTE near 30, trend strength.
-5. Ranking: top 5, at most 2 per symbol, already-logged trades skipped.
-6. Sizing: risk per trade at most 1% of `account_size`, total open risk at most 5%
-   (including trades you logged). With `risk_basis = "premium"` (default) the risk of a
-   long option is the full premium, which is its true max loss.
-7. Exits shown on each card: +50% target, -35% stop, close at 7 days to expiry.
+This tries to follow how a disciplined options trader works: trade with the trend,
+pick the structure by how expensive options are, avoid events, don't chase, size small.
+**Every number is an untested guess and none of this is financial advice.**
+
+1. **Market check.** VIX must be present and fresh. Above 30: no new outright long
+   options (debit spreads are still allowed, since the sold leg offsets rich premium).
+2. **Trend per name** from completed daily closes: price > SMA20 > SMA50 means calls;
+   price < SMA20 < SMA50 means puts; otherwise nothing for that name. If price is more
+   than 2 typical 20-day moves away from SMA20, it's "stretched" and skipped (don't chase).
+3. **Events.** Single stocks: if Market Data returns an earnings date before expiry, that
+   expiry is skipped. On the trial plan earnings dates are only available for AAPL, so
+   the app also reads the options themselves: if implied vol jumps between two
+   expirations (forward vol above 1.35x the nearer one), the later expiries probably
+   contain an event and are skipped. Cards say "Earnings date not verified" when no date was available.
+4. **Bought leg filters** (each contract counted under the first filter it fails):
+   14-45 DTE, |delta| 0.35-0.60, bid/ask present, quote at most 20 min old (live), open
+   interest 500+, volume 100+, bid/ask spread at most 8% of mid.
+5. **Structure, by IV / 20-day realized vol:**
+   - up to 1.4: buy the option outright, or a debit spread (the score favours the spread above 1.15);
+   - 1.4-2.0: debit spread only: sell a further strike (delta 0.15-0.35, same expiry)
+     to cut the cost; max profit must be at least the debit (reward/risk 1.0+);
+   - above 2.0: premium too rich, no trade.
+   The app picks the structure that fits your per-trade budget, then the higher score.
+6. **Score** (0-100): trend 25%, volatility edge 20%, payoff (breakeven vs the expected
+   move, reward/risk) 20%, liquidity 15%, days to expiry 10%, delta 10%.
+7. **Ranking:** top 10, at most 1 per name, already-logged trades skipped.
+8. **Sizing:** each idea is sized on its own at up to 5% of `account_size` ($250 on $5,000).
+   The ideas are a **menu, not a portfolio**: if taking all of them would exceed the 15%
+   total cap ($750, minus trades you've logged), the page says so. Pick the best few.
+9. **Entry and exits on each card:** limit at mid, "don't pay above" mid + 3% (never above
+   the natural price); take profit at +50%, stop at -35%, close by 7 days to expiry. For
+   spreads these apply to the spread's value. Enter after 9:45 ET when spreads have settled.
+
+Each card shows the thesis (trend, volatility, payoff, events, liquidity, VIX), the
+breakeven and the 1-standard-deviation expected move to expiry, and, for single stocks,
+a reminder to **check Deloitte's restricted entity list**.
 
 Optional credit spreads (`[credit_spreads] enabled = true`): 21-45 DTE, short delta
 0.10-0.20, $5 wide, take profit at 50% of the credit, stop when the loss is 200% of the credit, close at 10 DTE.
-
-**Note on the placeholder $25,000 account:** 1% = $250. A single SPY or QQQ contract in
-these delta and DTE ranges usually costs more than that, so most of them are rejected as
-"too expensive for risk budget". Set `account_size` to your real number.
 
 ## Security
 

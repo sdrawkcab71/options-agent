@@ -2,9 +2,18 @@
 # Edit freely; restart the app (or press Refresh) to apply.
 
 [universe]
-symbols = ["SPY", "QQQ", "IWM"]   # SPX later
-max_ideas = 3                      # never padded: fewer is fine, zero is fine
-max_per_symbol = 2
+# Liquid optionable US stocks + ETFs. Single stocks: check Deloitte's restricted entity list.
+symbols = [
+  "SPY", "QQQ", "IWM", "DIA", "XLF", "XLE", "XLK", "XLV", "XLI", "XLY", "SMH", "KRE", "GLD", "TLT", "EEM",
+  "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AMD", "AVGO", "NFLX",
+  "CRM", "ORCL", "ADBE", "INTC", "MU", "QCOM", "PLTR", "UBER", "SHOP", "COIN",
+  "JPM", "BAC", "WFC", "C", "GS", "XOM", "CVX", "PFE", "MRK", "LLY",
+  "UNH", "JNJ", "KO", "PEP", "WMT", "COST", "HD", "DIS", "BA", "F",
+  "GM", "T", "VZ", "SOFI", "NKE", "SBUX",
+]
+etfs = ["SPY", "QQQ", "IWM", "DIA", "XLF", "XLE", "XLK", "XLV", "XLI", "XLY", "SMH", "KRE", "GLD", "TLT", "EEM"]
+max_ideas = 10                     # never padded: fewer is fine, zero is fine (hard cap 10)
+max_per_symbol = 1                 # spread ideas across names
 
 [account]
 account_size = 5000
@@ -24,8 +33,25 @@ min_dte = 14
 max_dte = 45
 min_delta = 0.35
 max_delta = 0.60
-max_iv_to_realized = 1.4
+max_iv_to_realized = 1.4          # buy outright only when IV / realized vol is at most this
 realized_vol_days = 20
+max_extension = 2.0                # don't chase: skip if price is > 2 typical 20-day moves above/below SMA20
+
+[debit_spreads]
+# When options are expensive, buy one strike and sell a further one (same expiry) to cut the cost.
+enabled = true
+prefer_spread_above_iv_rv = 1.15   # below this IV/realized, buying outright is preferred
+max_iv_to_realized = 2.0           # above this, premium is too rich: no trade
+short_delta_min = 0.15             # the strike you sell
+short_delta_max = 0.35
+min_reward_risk = 1.0              # max profit must be at least the debit paid
+
+[events]
+avoid_earnings = true              # don't hold through earnings/events (IV crush, gaps)
+forward_vol_ratio = 1.35           # term-structure event detection; lower = more cautious
+
+[entry]
+max_chase_pct = 3.0                # "don't pay more than" = mid + 3% (never above the ask)
 
 [liquidity]
 min_open_interest = 500
@@ -56,8 +82,10 @@ watchlist_max_age_days = 4
 # Credits: Market Data charges 1 credit per option contract returned with prices.
 # These server-side filters keep the chain small. One expiration nearest each target DTE.
 chain_dte_targets = [21, 30, 40]
-chain_delta_range = [0.30, 0.65]   # a bit wider than the rule so rejections are visible
+chain_delta_range = [0.15, 0.65]   # covers the bought leg and the sold leg of debit spreads
 candles_countback = 80
+max_credits_per_scan = 4000        # stop fetching chains past this (trial = 10,000/day; Free = 100/day)
+workers = 6                        # parallel requests (Market Data allows 50)
 
 [credit_spreads]
 enabled = false                    # optional second strategy

@@ -28,8 +28,9 @@ class CreditSpreadRules:
 @dataclass
 class Rules:
     symbols: list[str] = field(default_factory=lambda: ["SPY", "QQQ", "IWM"])
-    max_ideas: int = 5
-    max_per_symbol: int = 2
+    max_ideas: int = 10
+    max_per_symbol: int = 1
+    etfs: list[str] = field(default_factory=lambda: ["SPY", "QQQ", "IWM", "DIA"])
 
     account_size: float = 25000.0
     max_risk_per_trade_pct: float = 1.0
@@ -45,6 +46,19 @@ class Rules:
     max_delta: float = 0.60
     max_iv_to_realized: float = 1.4
     realized_vol_days: int = 20
+    max_extension: float = 2.0          # don't chase: price vs SMA20 in typical 20-day moves
+
+    debit_spreads: bool = True
+    prefer_spread_above_iv_rv: float = 1.15
+    spread_max_iv_to_realized: float = 2.0
+    spread_short_delta_min: float = 0.15
+    spread_short_delta_max: float = 0.35
+    min_reward_risk: float = 1.0
+
+    avoid_earnings: bool = True
+    event_forward_vol_ratio: float = 1.35
+
+    max_chase_pct: float = 3.0
 
     min_open_interest: int = 500
     min_volume: int = 100
@@ -69,6 +83,8 @@ class Rules:
     chain_dte_targets: list[int] = field(default_factory=lambda: [21, 30, 40])
     chain_delta_range: list[float] = field(default_factory=lambda: [0.30, 0.65])
     candles_countback: int = 80
+    max_credits_per_scan: int = 4000
+    workers: int = 6
 
     credit_spreads: CreditSpreadRules = field(default_factory=CreditSpreadRules)
 
@@ -86,6 +102,7 @@ _MAP = {
     ("universe", "symbols"): "symbols",
     ("universe", "max_ideas"): "max_ideas",
     ("universe", "max_per_symbol"): "max_per_symbol",
+    ("universe", "etfs"): "etfs",
     ("account", "account_size"): "account_size",
     ("account", "max_risk_per_trade_pct"): "max_risk_per_trade_pct",
     ("account", "max_total_open_risk_pct"): "max_total_open_risk_pct",
@@ -98,6 +115,16 @@ _MAP = {
     ("long_options", "max_delta"): "max_delta",
     ("long_options", "max_iv_to_realized"): "max_iv_to_realized",
     ("long_options", "realized_vol_days"): "realized_vol_days",
+    ("long_options", "max_extension"): "max_extension",
+    ("debit_spreads", "enabled"): "debit_spreads",
+    ("debit_spreads", "prefer_spread_above_iv_rv"): "prefer_spread_above_iv_rv",
+    ("debit_spreads", "max_iv_to_realized"): "spread_max_iv_to_realized",
+    ("debit_spreads", "short_delta_min"): "spread_short_delta_min",
+    ("debit_spreads", "short_delta_max"): "spread_short_delta_max",
+    ("debit_spreads", "min_reward_risk"): "min_reward_risk",
+    ("events", "avoid_earnings"): "avoid_earnings",
+    ("events", "forward_vol_ratio"): "event_forward_vol_ratio",
+    ("entry", "max_chase_pct"): "max_chase_pct",
     ("liquidity", "min_open_interest"): "min_open_interest",
     ("liquidity", "min_volume"): "min_volume",
     ("liquidity", "max_spread_pct_of_mid"): "max_spread_pct_of_mid",
@@ -116,6 +143,8 @@ _MAP = {
     ("data", "chain_dte_targets"): "chain_dte_targets",
     ("data", "chain_delta_range"): "chain_delta_range",
     ("data", "candles_countback"): "candles_countback",
+    ("data", "max_credits_per_scan"): "max_credits_per_scan",
+    ("data", "workers"): "workers",
 }
 
 
@@ -148,8 +177,9 @@ def validate(r: Rules) -> None:
     problems = []
     if not r.symbols:
         problems.append("symbols is empty")
-    r.symbols = [str(s).strip().upper() for s in r.symbols]
-    bad = [s for s in r.symbols if not _SYMBOL_RE.match(s)]
+    r.symbols = list(dict.fromkeys(str(s).strip().upper() for s in r.symbols))
+    r.etfs = [str(s).strip().upper() for s in r.etfs]
+    bad = [s for s in r.symbols + r.etfs if not _SYMBOL_RE.match(s)]
     if bad:
         problems.append(f"invalid symbol(s): {', '.join(bad)}")
     if not (0 < r.min_delta <= r.max_delta < 1):
@@ -193,8 +223,20 @@ def validate(r: Rules) -> None:
         problems.append("underlying_move_pct must be > 0")
     if r.max_per_symbol < 1 or r.max_ideas < 1:
         problems.append("max_ideas and max_per_symbol must be >= 1")
-    if r.max_ideas > 5:
-        problems.append("max_ideas cannot be above 5 (hard rule)")
+    if r.max_ideas > 10:
+        problems.append("max_ideas cannot be above 10 (hard rule)")
+    if len(r.symbols) > 150:
+        problems.append("at most 150 symbols")
+    if not (0 < r.spread_short_delta_min < r.spread_short_delta_max <= r.min_delta):
+        problems.append("debit spread short delta range must sit below the long delta range")
+    if not (0 < r.prefer_spread_above_iv_rv <= r.spread_max_iv_to_realized):
+        problems.append("debit spread IV/realized thresholds invalid")
+    if r.min_reward_risk <= 0 or r.max_extension <= 0 or r.event_forward_vol_ratio <= 1:
+        problems.append("reward/risk and extension must be > 0; event ratio must be > 1")
+    if not (0 <= r.max_chase_pct <= 20):
+        problems.append("max_chase_pct must be 0-20")
+    if r.max_credits_per_scan < 10 or not (1 <= r.workers <= 16):
+        problems.append("max_credits_per_scan must be >= 10 and workers 1-16")
     if not r.chain_dte_targets or any(int(x) < 1 for x in r.chain_dte_targets):
         problems.append("chain_dte_targets must be positive day counts")
     dr = r.chain_delta_range
@@ -218,8 +260,9 @@ _SYMBOL_RE = re.compile(r"^[A-Z][A-Z.]{0,9}$")
 # (section, key) -> (label, help). Order here is the order on the settings page.
 FIELD_INFO: dict[tuple[str, str], tuple[str, str]] = {
     ("universe", "symbols"): ("Symbols", "Comma-separated tickers, e.g. SPY, QQQ, IWM"),
-    ("universe", "max_ideas"): ("Max ideas", "1-5; the list is never padded"),
-    ("universe", "max_per_symbol"): ("Max ideas per symbol", ""),
+    ("universe", "max_ideas"): ("Max ideas", "1-10; the list is never padded"),
+    ("universe", "max_per_symbol"): ("Max ideas per symbol", "1 = spread ideas across names"),
+    ("universe", "etfs"): ("Which symbols are ETFs", "everything else is flagged as a single stock (Deloitte restricted list check)"),
     ("account", "account_size"): ("Account size ($)", ""),
     ("account", "max_risk_per_trade_pct"): ("Max risk per trade (%)", "of account size"),
     ("account", "max_total_open_risk_pct"): ("Max total open risk (%)", "logged trades + new ideas"),
@@ -232,6 +275,16 @@ FIELD_INFO: dict[tuple[str, str], tuple[str, str]] = {
     ("long_options", "max_delta"): ("Max delta", "absolute value"),
     ("long_options", "max_iv_to_realized"): ("Max IV / realized vol", ""),
     ("long_options", "realized_vol_days"): ("Realized vol window (days)", ""),
+    ("long_options", "max_extension"): ("Don't chase: max stretch from SMA20", "in typical 20-day moves; above = wait for a pullback"),
+    ("debit_spreads", "enabled"): ("Debit spreads enabled", "used when options are expensive"),
+    ("debit_spreads", "prefer_spread_above_iv_rv"): ("Prefer spread when IV/realized above", "below this, buy outright"),
+    ("debit_spreads", "max_iv_to_realized"): ("Max IV / realized for spreads", "above = premium too rich, no trade"),
+    ("debit_spreads", "short_delta_min"): ("Sold leg min delta", ""),
+    ("debit_spreads", "short_delta_max"): ("Sold leg max delta", ""),
+    ("debit_spreads", "min_reward_risk"): ("Min reward / risk", "max profit / debit"),
+    ("events", "avoid_earnings"): ("Avoid holding through earnings/events", "known dates + term-structure detection"),
+    ("events", "forward_vol_ratio"): ("Event detection sensitivity", "forward vol / calmest vol; lower = more cautious"),
+    ("entry", "max_chase_pct"): ("Don't pay more than mid + (%)", ""),
     ("liquidity", "min_open_interest"): ("Min open interest", ""),
     ("liquidity", "min_volume"): ("Min volume", ""),
     ("liquidity", "max_spread_pct_of_mid"): ("Max bid/ask spread (% of mid)", ""),
@@ -250,6 +303,8 @@ FIELD_INFO: dict[tuple[str, str], tuple[str, str]] = {
     ("data", "chain_dte_targets"): ("Chain expirations near (days)", "comma-separated; fewer = fewer credits"),
     ("data", "chain_delta_range"): ("Chain delta range requested", "low, high; a bit wider than the rule"),
     ("data", "candles_countback"): ("Daily candles fetched", ""),
+    ("data", "max_credits_per_scan"): ("Max credits per scan", "scan stops fetching chains past this"),
+    ("data", "workers"): ("Parallel requests", "1-16"),
     ("credit_spreads", "enabled"): ("Credit spreads enabled", "optional second strategy"),
     ("credit_spreads", "min_dte"): ("Spread min days to expiry", ""),
     ("credit_spreads", "max_dte"): ("Spread max days to expiry", ""),
@@ -264,6 +319,7 @@ FIELD_INFO: dict[tuple[str, str], tuple[str, str]] = {
 SECTION_TITLES = {
     "universe": "Universe", "account": "Account & risk", "direction": "Trend",
     "long_options": "Buying options", "liquidity": "Liquidity", "exits": "Exits",
+    "debit_spreads": "Debit spreads", "events": "Earnings & events", "entry": "Entry",
     "vix": "VIX", "alerts": "Alerts", "modes": "Scanning", "data": "Data / credits",
     "credit_spreads": "Credit spreads (optional)",
 }
@@ -354,33 +410,68 @@ _SECTION_LINE = re.compile(r"^\s*\[([A-Za-z0-9_]+)\]\s*(#.*)?$")
 _KEY_LINE = re.compile(r"^(\s*)([A-Za-z0-9_]+)(\s*=\s*)(.*?)(\s*#.*)?$")
 
 
+def _bracket_depth(text: str) -> int:
+    """Net [ ] depth of a TOML value fragment, ignoring brackets inside strings and comments."""
+    depth, in_str = 0, None
+    for ch in text:
+        if in_str:
+            if ch == in_str:
+                in_str = None
+        elif ch in "\"'":
+            in_str = ch
+        elif ch == "#":
+            break
+        elif ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+    return depth
+
+
 def update_toml_text(text: str, changes: dict[tuple[str, str], object]) -> str:
-    """Replace values in place, keeping comments and layout. Missing keys are added."""
+    """Replace values in place, keeping comments and layout (multi-line arrays are
+    collapsed to one line). Missing keys are added to their section."""
     lines = text.splitlines()
+    out: list[str] = []
     section = None
     done = set()
-    for i, line in enumerate(lines):
+    i = 0
+    while i < len(lines):
+        line = lines[i]
         m = _SECTION_LINE.match(line)
         if m:
             section = m.group(1)
+            out.append(line)
+            i += 1
             continue
         m = _KEY_LINE.match(line)
         if m and (section, m.group(2)) in changes:
             key = (section, m.group(2))
-            lines[i] = (m.group(1) + m.group(2) + m.group(3) + toml_literal(changes[key])
-                        + (m.group(5) or ""))
+            comment = m.group(5) or ""
+            depth = _bracket_depth(m.group(4))
+            j = i
+            while depth > 0 and j + 1 < len(lines):      # swallow the rest of a multi-line array
+                j += 1
+                depth += _bracket_depth(lines[j])
+                if depth <= 0 and "#" in lines[j]:
+                    comment = "  " + lines[j][lines[j].index("#"):]
+            out.append(m.group(1) + m.group(2) + m.group(3) + toml_literal(changes[key]) + comment)
             done.add(key)
+            i = j + 1
+            continue
+        out.append(line)
+        i += 1
     for (sec, key), value in changes.items():
         if (sec, key) in done:
             continue
-        header = next((i for i, l in enumerate(lines)
+        header = next((n for n, l in enumerate(out)
                        if (m := _SECTION_LINE.match(l)) and m.group(1) == sec), None)
         new_line = f"{key} = {toml_literal(value)}"
         if header is None:
-            lines += ["", f"[{sec}]", new_line]
+            out += ["", f"[{sec}]", new_line]
         else:
-            lines.insert(header + 1, new_line)
-    return "\n".join(lines) + "\n"
+            out.insert(header + 1, new_line)
+    return "\n".join(out) + "\n"
 
 
 def save_settings(path: Path | str | None, form: dict) -> Rules:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import random
+import threading
 import zlib
 from datetime import date, datetime, timedelta
 
@@ -22,6 +23,25 @@ _PROFILES = {
     "IWM": (230.0, 0.0013, 0.007),
 }
 _DEFAULT = (100.0, 0.0, 0.008)
+
+
+def _profile(symbol: str) -> tuple[float, float, float]:
+    """Synthetic price/drift/vol for any symbol (stable per symbol)."""
+    if symbol in _PROFILES:
+        return _PROFILES[symbol]
+    rng = random.Random(zlib.crc32(symbol.encode()))
+    base = rng.choice([12, 25, 40, 60, 90, 130, 180, 240, 320, 450])
+    drift = rng.choice([-0.0025, -0.0015, 0.0, 0.0005, 0.0015, 0.0025])
+    vol = rng.uniform(0.008, 0.026)
+    return float(base), drift, vol
+
+
+def _event_days(symbol: str) -> int | None:
+    """Some synthetic stocks get an 'earnings' date inside the scan window."""
+    if symbol in _PROFILES or len(symbol) <= 2:
+        return None
+    rng = random.Random(zlib.crc32(symbol.encode()) + 99)
+    return rng.choice([None, None, None, 9, 18, 26, 33, 60])
 
 
 def _ncdf(x: float) -> float:
@@ -59,24 +79,30 @@ class DemoProvider:
         self.scan_no = 0
         self._nudge: dict[str, float] = {}
         self._history: dict[str, Candles] = {}
+        self._lock = threading.RLock()
 
     def begin_scan(self) -> None:
         self.stats = FetchStats()
         self.scan_no += 1
         rng = random.Random(self.seed * 1000 + self.scan_no)
-        for sym in list(_PROFILES) + list(self._nudge):
+        for sym in list(dict.fromkeys(list(_PROFILES) + list(self._nudge))):
             # mostly small moves; occasionally > 1% so the move alert can be seen
             step = rng.gauss(0, 0.004) + (rng.choice([-1, 1]) * 0.012 if rng.random() < 0.15 else 0)
             self._nudge[sym] = self._nudge.get(sym, 0.0) + step
 
     def _count(self, credits: int = 1) -> None:
-        self.stats.requests += 1
-        self.stats.credits += credits
+        with self._lock:
+            self.stats.requests += 1
+            self.stats.credits += credits
 
     def daily_candles(self, symbol: str, countback: int) -> Candles:
         self._count()
+        with self._lock:
+            return self._candles(symbol, countback)
+
+    def _candles(self, symbol: str, countback: int) -> Candles:
         if symbol not in self._history:
-            base, drift, vol = _PROFILES.get(symbol, _DEFAULT)
+            base, drift, vol = _profile(symbol)
             rng = random.Random(zlib.crc32(symbol.encode()) + self.seed)
             n = max(countback, 80)
             closes = [base]
@@ -94,9 +120,11 @@ class DemoProvider:
 
     def _spot(self, symbol: str) -> float:
         last = self.daily_candles(symbol, 80).closes[-1]
-        self.stats.requests -= 1
-        self.stats.credits -= 1
-        base, drift, _ = _PROFILES.get(symbol, _DEFAULT)
+        with self._lock:
+            self.stats.requests -= 1
+            self.stats.credits -= 1
+            self._nudge.setdefault(symbol, 0.0)
+        base, drift, _ = _profile(symbol)
         return last * math.exp(drift + self._nudge.get(symbol, 0.0))
 
     def price(self, symbol: str) -> PriceQuote:
@@ -104,7 +132,7 @@ class DemoProvider:
         return PriceQuote(price=round(self._spot(symbol), 2), updated=now_ny())
 
     def _realized(self, symbol: str) -> float:
-        return _PROFILES.get(symbol, _DEFAULT)[2] * math.sqrt(252)
+        return _profile(symbol)[2] * math.sqrt(252)
 
     def _contract(self, root: str, exp: date, side: str, strike: float, spot: float,
                   now: datetime) -> OptionContract:
@@ -113,7 +141,11 @@ class DemoProvider:
         t = max((exp - now.date()).days, 0) / 365.0
         moneyness = math.log(strike / spot)
         skew = -0.6 * moneyness if side == "put" else -0.3 * moneyness
-        iv = max(0.05, self._realized(root) * rng.uniform(1.05, 1.55) + skew)
+        iv = max(0.05, self._realized(root) * rng.uniform(0.85, 1.45) + skew)
+        ev = _event_days(root)
+        if ev is not None and (exp - now.date()).days >= ev:
+            days = max((exp - now.date()).days, 1)
+            iv = math.sqrt(iv * iv + 0.08 ** 2 * 365 / days)   # ~8% earnings move priced in
         theo, delta = bs_price_delta(spot, strike, t, iv, side)
         theo = max(theo, 0.01)
         spread_pct = rng.choice([0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.10, 0.14])
@@ -156,6 +188,10 @@ class DemoProvider:
 
     def market_open(self, day: date) -> bool | None:
         return None
+
+    def earnings(self, symbol: str, today: date):
+        ev = _event_days(symbol)
+        return None if ev is None else today + timedelta(days=ev)
 
     # demo VIX lives here too so it shares the scan nudges
     def vix(self, want_intraday: bool) -> VixReading:

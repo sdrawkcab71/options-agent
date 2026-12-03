@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -53,6 +54,9 @@ class MarketDataProvider:
         self._open = opener or urllib.request.urlopen
         self.stats = FetchStats()
         self._status_cache: dict[date, bool | None] = {}
+        self._earnings_cache: dict[tuple[str, date], object] = {}
+        self._earnings_blocked = False     # set after a 402: plan has no earnings data
+        self._lock = threading.Lock()
 
     def __repr__(self) -> str:  # never show the token
         return "MarketDataProvider(token=***)"
@@ -70,7 +74,8 @@ class MarketDataProvider:
             "Accept": "application/json",
             "User-Agent": USER_AGENT,
         })
-        self.stats.requests += 1
+        with self._lock:
+            self.stats.requests += 1
         try:
             resp = self._open(req, timeout=TIMEOUT)
             status = resp.status
@@ -114,13 +119,15 @@ class MarketDataProvider:
             except ValueError:
                 return None
         consumed = _int("X-Api-Ratelimit-Consumed")
-        if consumed:
-            self.stats.credits += consumed
         rem, lim = _int("X-Api-Ratelimit-Remaining"), _int("X-Api-Ratelimit-Limit")
-        if rem is not None:
-            self.stats.credits_remaining = rem
-        if lim is not None:
-            self.stats.credits_limit = lim
+        with self._lock:
+            if consumed:
+                self.stats.credits += consumed
+            if rem is not None:
+                self.stats.credits_remaining = rem if self.stats.credits_remaining is None \
+                    else min(rem, self.stats.credits_remaining)
+            if lim is not None:
+                self.stats.credits_limit = lim
 
     # ---- Endpoints -------------------------------------------------------
     def daily_candles(self, symbol: str, countback: int) -> Candles:
@@ -153,6 +160,29 @@ class MarketDataProvider:
         d = self._get(f"/v1/options/quotes/{urllib.parse.quote(occ_symbol)}/")
         rows = parse_chain(d) if d else []
         return rows[0] if rows else None
+
+    def earnings(self, symbol: str, today: date):
+        """Next earnings report date, or None if none is scheduled within ~3 years.
+        Returns the string "unknown" when the plan has no earnings data (402: premium
+        endpoint; on trials only AAPL works) or the lookup fails."""
+        key = (symbol, today)
+        if key in self._earnings_cache:
+            return self._earnings_cache[key]
+        if self._earnings_blocked:
+            return "unknown"
+        try:
+            d = self._get(f"/v1/stocks/earnings/{urllib.parse.quote(symbol)}/")
+        except DataError as e:
+            if "402" in str(e):
+                self._earnings_blocked = symbol != "AAPL"
+            return "unknown"
+        result = None
+        if d and d.get("reportDate"):
+            dates = sorted(from_epoch(t).date() for t in d["reportDate"] if t)
+            upcoming = [x for x in dates if x >= today]
+            result = upcoming[0] if upcoming else None
+        self._earnings_cache[key] = result
+        return result
 
     def market_open(self, day: date) -> bool | None:
         if day in self._status_cache:

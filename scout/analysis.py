@@ -42,3 +42,60 @@ def vix_regime(vix: float | None, low: float = 15.0, high: float = 25.0) -> str 
     if vix <= high:
         return "normal"
     return "high"
+
+
+# ---- volatility toolkit -------------------------------------------------------
+
+def pct_change(closes: list[float], days: int) -> float | None:
+    if len(closes) < days + 1 or closes[-days - 1] <= 0:
+        return None
+    return closes[-1] / closes[-days - 1] - 1
+
+
+def expected_move(price: float, vol: float, days: int) -> float:
+    """One standard deviation price move over `days` calendar days."""
+    return price * vol * math.sqrt(max(days, 0) / 365.0)
+
+
+def extension(price: float, sma_fast: float, rv: float, window: int = 20) -> float | None:
+    """Distance of price from SMA20 in units of the typical 20-day move. >2 = stretched."""
+    if not sma_fast or not rv:
+        return None
+    typical = rv * math.sqrt(window / 252.0)
+    return (price / sma_fast - 1) / typical if typical > 0 else None
+
+
+def atm_iv_by_expiry(contracts) -> dict:
+    """Implied vol of the contract closest to 0.50 delta for each expiration."""
+    best: dict = {}
+    for c in contracts:
+        if c.iv is None or c.delta is None or c.iv <= 0:
+            continue
+        d = abs(abs(c.delta) - 0.5)
+        if c.expiration not in best or d < best[c.expiration][0]:
+            best[c.expiration] = (d, c.iv)
+    return {exp: v[1] for exp, v in sorted(best.items())}
+
+
+def event_flags(atm_ivs: dict, today, ratio: float = 1.35) -> dict:
+    """Flag expirations that probably include an event (earnings etc.).
+
+    Uses forward volatility between consecutive expirations: if the vol implied for
+    the window (previous expiry, this expiry] is much higher than the calmest
+    level on the curve, something is priced into that window, and every later
+    expiry carries it too. Returns {expiration: True/False}.
+    """
+    exps = sorted(atm_ivs)
+    if not exps:
+        return {}
+    base = min(atm_ivs.values())
+    flags, flagged, prev_t, prev_var = {}, False, 0.0, 0.0
+    for e in exps:
+        t = max((e - today).days, 1) / 365.0
+        var = atm_ivs[e] ** 2 * t
+        fwd = math.sqrt(max(var - prev_var, 0.0) / (t - prev_t)) if t > prev_t else atm_ivs[e]
+        if fwd > base * ratio:
+            flagged = True
+        flags[e] = flagged
+        prev_t, prev_var = t, var
+    return flags

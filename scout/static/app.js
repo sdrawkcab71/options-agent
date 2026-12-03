@@ -114,13 +114,18 @@ function renderList(id, items) {
 function ideaCard(idea, s) {
   const synthetic = s.synthetic;
   const watch = !idea.tradable;
-  const title = `${idea.underlying} ${idea.strategy.replace(/_/g, " ")} - ${idea.expiration} (${idea.dte} days)`;
+  const label = idea.strategy_label || idea.strategy.replace(/_/g, " ");
+  const title = `#${idea.rank} ${idea.underlying}: ${label}, ${idea.expiration} (${idea.dte} days)`;
+  const single = idea.asset_type === "Single stock";
+  const unverified = (idea.earnings || "").startsWith("NOT VERIFIED");
   const legs = idea.legs.map((l) => `${l.action} ${l.symbol}`).join(" / ");
   const card = el("div", {class: "card" + (synthetic ? " synthetic" : "") + (watch ? " watch" : "")},
     el("div", {class: "card-head"},
       el("h3", {}, title,
         synthetic ? el("span", {class: "tag synth"}, "SYNTHETIC") : null,
         watch ? el("span", {class: "tag"}, "DELAYED - NOT TRADABLE") : null,
+        idea.asset_type ? el("span", {class: "tag" + (single ? " warn" : "")}, single ? "Single stock: check Deloitte restricted list" : "ETF") : null,
+        unverified ? el("span", {class: "tag nfa"}, "Earnings date not verified") : null,
         el("span", {class: "tag nfa"}, "Not financial advice")),
       el("div", {class: "score", title: "0-100, heuristic; untested"}, "Score " + num(idea.score, 1))),
     el("div", {class: "order"},
@@ -130,23 +135,32 @@ function ideaCard(idea, s) {
       }}, "Copy") : null),
   );
   const isCredit = idea.strategy.endsWith("credit_spread");
+  const isSpread = idea.strategy.includes("spread");
   const grid = el("div", {class: "grid"});
   const cell = (label, value, cls) => grid.append(el("div", {class: cls || ""}, el("span", {}, label), value));
-  cell(isCredit ? "Limit credit" : (watch ? "Reference mid (delayed)" : "Limit price"), money(idea.limit_price));
+  cell(isCredit ? "Limit credit" : (watch ? "Reference mid (delayed)" : (isSpread ? "Limit debit" : "Limit price")), money(idea.limit_price));
+  if (idea.max_entry !== null && idea.max_entry !== undefined && !isCredit) cell(watch ? "Max entry (reference)" : "Don't pay above", money(idea.max_entry));
   cell(watch ? "Contracts (reference)" : "Contracts", idea.contracts);
   cell("Max loss", money(idea.max_loss), "loss");
-  cell(isCredit ? "Target (spread value)" : "Target (+" + s.rules.target_pct + "%)", money(idea.target_price));
-  cell(isCredit ? "Stop (spread value)" : "Stop (-" + s.rules.stop_pct + "%)", money(idea.stop_price));
+  cell("Max profit", idea.max_profit === null || idea.max_profit === undefined ? "open-ended" : money(idea.max_profit));
+  if (idea.reward_risk !== null && idea.reward_risk !== undefined) cell("Reward / risk", num(idea.reward_risk, 1) + "x");
+  if (idea.breakeven !== null && idea.breakeven !== undefined) cell("Breakeven at expiry", num(idea.breakeven) + (idea.underlying_price ? ` (${((idea.breakeven / idea.underlying_price - 1) * 100).toFixed(1)}%)` : ""));
+  if (idea.expected_move) cell("Expected move to expiry", "+/-" + num(idea.expected_move) + " (1 s.d.)");
+  cell("Underlying", num(idea.underlying_price));
+  if (idea.earnings) cell("Earnings", idea.earnings);
+  cell(isSpread ? "Target (spread value)" : "Target (+" + s.rules.target_pct + "%)", money(idea.target_price));
+  cell(isSpread ? "Stop (spread value)" : "Stop (-" + s.rules.stop_pct + "%)", money(idea.stop_price));
   cell("Time exit by", idea.time_exit_date);
   cell("Days to expiry", idea.dte);
-  cell(isCredit ? "Short delta" : "Delta", num(idea.delta, 2));
+  cell(isCredit ? "Short delta" : (isSpread ? "Bought leg delta" : "Delta"), num(idea.delta, 2));
   cell("IV / realized", idea.iv_to_realized === null ? "n/a" : num(idea.iv_to_realized, 2) + "x");
   cell("Bid/ask spread", num(idea.spread_pct, 1) + "% of mid");
   cell("Open int. / volume", `${(idea.open_interest || 0).toLocaleString()} / ${(idea.volume || 0).toLocaleString()}`);
   cell("Quote time", when(idea.quote_time));
   cell("Legs", legs, "wide");
   card.append(grid);
-  card.append(el("ul", {class: "why"}, idea.why.map((w) => el("li", {}, w))));
+  card.append(el("h4", {}, "Thesis"), el("ul", {class: "why"}, idea.why.map((w) => el("li", {}, w))));
+  if (idea.timing && idea.timing.length) card.append(el("h4", {}, "Timing & exits"), el("ul", {class: "why"}, idea.timing.map((w) => el("li", {}, w))));
 
   if (idea.tradable && s.positions !== null) {
     const fill = el("input", {type: "number", step: "0.01", min: "0.01", value: num(idea.limit_price), "aria-label": "Fill price",
@@ -178,7 +192,7 @@ function renderIdeas(s) {
     box.append(el("div", {class: "empty"}, "NO TRADE. No idea passed every rule with fresh data. The list is never padded."));
     return;
   }
-  r.ideas.forEach((i) => box.append(ideaCard(i, s)));
+  r.ideas.forEach((i, n) => { i.rank = n + 1; box.append(ideaCard(i, s)); });
 }
 
 function renderTables(s) {
@@ -192,10 +206,12 @@ function renderTables(s) {
     rej.append(el("tr", {}, el("th", {}, "Contracts examined"), el("th", {class: "num"}, r.contracts_seen)));
   }
   const sym = $("symbols");
-  sym.replaceChildren(el("tr", {}, ["Symbol", "Price", "SMA20", "SMA50", "Realized vol", "Status"].map((h) => el("th", {}, h))));
+  sym.replaceChildren(el("tr", {}, ["Symbol", "Price", "20d", "SMA20", "SMA50", "Realized vol", "ATM IV / RV", "Earnings / events", "Status"].map((h) => el("th", {}, h))));
   if (r) Object.values(r.symbols).forEach((i) => sym.append(el("tr", {},
-    el("td", {}, i.symbol), el("td", {class: "num"}, num(i.price)), el("td", {class: "num"}, num(i.sma_fast)),
-    el("td", {class: "num"}, num(i.sma_slow)), el("td", {class: "num"}, pct(i.realized_vol)), el("td", {}, i.status || "-"))));
+    el("td", {}, i.symbol), el("td", {class: "num"}, num(i.price)), el("td", {class: "num"}, i.ret20 === undefined || i.ret20 === null ? "-" : pct(i.ret20)),
+    el("td", {class: "num"}, num(i.sma_fast)), el("td", {class: "num"}, num(i.sma_slow)), el("td", {class: "num"}, pct(i.realized_vol)),
+    el("td", {class: "num"}, i.iv_rv ? num(i.iv_rv, 2) + "x" : "-"),
+    el("td", {}, [i.earnings, i.event].filter(Boolean).join("; ") || "-"), el("td", {}, i.status || "-"))));
 
   if (s.positions !== null) {
     const pt = $("positions");

@@ -46,7 +46,7 @@ class SettingsTests(unittest.TestCase):
     def test_hard_rules_cannot_be_broken(self):
         before = self.path.read_text()
         bad_inputs = [
-            {"universe.max_ideas": "6"},
+            {"universe.max_ideas": "11"},
             {"modes.refresh_min_seconds": "10"},
             {"modes.watchlist_max_age_days": "7"},
             {"long_options.min_dte": "0"},

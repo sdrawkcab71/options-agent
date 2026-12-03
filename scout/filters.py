@@ -24,10 +24,31 @@ F_SYMBOL_CAP = "per-symbol cap"
 F_TOTAL_RISK = "total open risk cap"
 F_TOP_N = "outside top ideas"
 F_HELD = "already entered (logged)"
+F_EVENT = "earnings/event before expiry"
+F_RICH = "premium too rich (IV / realized)"
+F_NO_SPREAD = "no spread with enough reward/risk"
+F_BUDGET = "credit budget reached"
 F_NO_WING = "no $-wide long leg"
 F_CREDIT = "credit too small"
 
 EPS = 1e-9  # boundary values (e.g. exactly 8.0%) count as passing
+
+
+def check_base(c: OptionContract, rules: Rules, want_side: str, today: date, now: datetime,
+               max_age_minutes: float) -> str | None:
+    """Side, DTE, delta and liquidity for the bought leg (IV/realized is judged per structure)."""
+    if c.side != want_side:
+        return F_SIDE
+    dte = days_to_expiry(c.expiration, today)
+    if not (rules.min_dte <= dte <= rules.max_dte):
+        return F_DTE
+    if c.delta is None or not (rules.min_delta - EPS <= abs(c.delta) <= rules.max_delta + EPS):
+        return F_DELTA
+    return _liquidity(c, rules, now, max_age_minutes)
+
+
+def liquid(c: OptionContract, rules: Rules, now: datetime, max_age_minutes: float) -> bool:
+    return _liquidity(c, rules, now, max_age_minutes) is None
 
 
 def check_long(c: OptionContract, rules: Rules, want_side: str, today: date, now: datetime,

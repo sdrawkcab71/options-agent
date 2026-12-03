@@ -102,7 +102,7 @@ class ScannerTests(unittest.TestCase):
     def test_high_vix_blocks_long_options(self):
         res = scan(FakeProvider([cheap()]), FakeVix(value=30.5))
         self.assertEqual(res.ideas, [])
-        self.assertTrue(any("no new long options" in n for n in res.notes))
+        self.assertTrue(any("no new outright long options" in n for n in res.notes))
         self.assertEqual(res.vix_regime, "high")
 
     def test_stale_underlying_price_skips_symbol(self):
@@ -131,7 +131,8 @@ class ScannerTests(unittest.TestCase):
         for sym in ("SPY", "QQQ", "IWM", "DIA"):
             for k in range(4):
                 chain.append(cheap(sym=sym, strike=600 + k, bid=0.50, ask=0.52))
-        res = scan(FakeProvider(chain), symbols=["SPY", "QQQ", "IWM", "DIA"], account_size=1_000_000)
+        res = scan(FakeProvider(chain), symbols=["SPY", "QQQ", "IWM", "DIA"], account_size=1_000_000,
+                   max_ideas=5, max_per_symbol=2)
         self.assertEqual(len(res.ideas), 5)
         per = {}
         for i in res.ideas:
@@ -139,18 +140,23 @@ class ScannerTests(unittest.TestCase):
         self.assertTrue(all(v <= 2 for v in per.values()))
         self.assertGreater(res.rejections.get(F.F_SYMBOL_CAP, 0) + res.rejections.get(F.F_TOP_N, 0), 0)
 
-    def test_total_risk_cap_limits_ideas(self):
+    def test_total_risk_cap_uses_logged_positions(self):
         chain = [cheap(sym=s, strike=600, bid=2.40, ask=2.44) for s in ("SPY", "QQQ", "IWM")]
-        # $242 each: 1 contract per idea; total cap $500 lets only 2 through
-        res = scan(FakeProvider(chain), symbols=["SPY", "QQQ", "IWM"], max_total_open_risk_pct=2.0)
-        self.assertEqual(len(res.ideas), 2)
-        self.assertEqual(res.rejections.get(F.F_TOTAL_RISK), 1)
+        r = rules(symbols=["SPY", "QQQ", "IWM"], max_total_open_risk_pct=2.0)   # $500 total
+        # ideas are a menu: each is sized on its own, with a note if taking all exceeds the cap
+        res = run_scan(LIVE, FakeProvider(chain), FakeVix(), r, 0.0, now=NOW)
+        self.assertEqual(len(res.ideas), 3)
+        self.assertTrue(any("together would risk" in n for n in res.notes))
+        # logged open risk of $400 leaves $100: nothing at $242 fits
+        res = run_scan(LIVE, FakeProvider(chain), FakeVix(), r, 400.0, now=NOW)
+        self.assertEqual(res.ideas, [])
+        self.assertEqual(res.rejections.get(F.F_TOTAL_RISK), 3)
 
     def test_too_expensive_explained(self):
         res = scan(FakeProvider([cheap(bid=9.0, ask=9.2)]))
         self.assertEqual(res.ideas, [])
         self.assertEqual(res.rejections.get(F.F_SIZE), 1)
-        self.assertTrue(any("per-trade risk limit" in n for n in res.notes))
+        self.assertTrue(any("per-trade limit" in n for n in res.notes))
 
     def test_watchlist_labels_not_tradable(self):
         old = cheap(updated=NOW - timedelta(days=2))
@@ -165,6 +171,53 @@ class ScannerTests(unittest.TestCase):
         res = scan(FakeProvider([old], price_age_min=60), FakeVix(age_min=60), mode=WATCHLIST)
         self.assertEqual(res.ideas, [])
         self.assertEqual(res.rejections.get(F.F_AGE), 1)
+
+    def test_rich_iv_uses_debit_spread(self):
+        # IV 0.15 vs realized ~0.097 -> about 1.54x: too rich to buy outright, fine for a spread
+        long_leg = cheap(strike=600, delta=0.50, bid=3.00, ask=3.06, iv=0.15, symbol="L")
+        short_leg = cheap(strike=606, delta=0.28, bid=1.00, ask=1.04, iv=0.145, symbol="S")
+        p = FakeProvider([long_leg, short_leg])
+        res = scan(p)
+        self.assertEqual(len(res.ideas), 1, res.rejections)
+        idea = res.ideas[0]
+        self.assertEqual(idea.strategy, "call_debit_spread")
+        self.assertAlmostEqual(idea.limit_price, 2.01)
+        self.assertEqual(idea.max_loss, 201.0)                     # 1 spread within $250
+        self.assertAlmostEqual(idea.reward_risk, round((6 - 2.01) / 2.01, 2))
+        self.assertIn("600/606 Call Debit Spread", idea.order_text)
+        self.assertTrue(idea.timing)
+
+    def test_premium_too_rich_no_trade(self):
+        c = cheap(iv=0.40)        # ~2.9x realized
+        res = scan(FakeProvider([c]))
+        self.assertEqual(res.ideas, [])
+
+    def test_event_in_term_structure_blocks(self):
+        near = cheap(strike=600, days=21, iv=0.12, symbol="N")
+        far = cheap(strike=600, days=30, iv=0.30, symbol="F")     # big forward-vol bump
+        res = scan(FakeProvider([near, far]), avoid_earnings=True)
+        self.assertEqual([i.key for i in res.ideas], ["N"])
+        self.assertEqual(res.rejections.get(F.F_EVENT), 1)
+
+    def test_known_earnings_before_expiry_blocks(self):
+        p = FakeProvider([cheap(sym="AAPL", symbol="X")])
+        p.earnings = lambda sym, today: TODAY + timedelta(days=10)
+        res = scan(p, symbols=["AAPL"], etfs=[])
+        self.assertEqual(res.ideas, [])
+        self.assertEqual(res.rejections.get(F.F_EVENT), 1)
+
+    def test_stretched_trend_is_not_chased(self):
+        res = scan(FakeProvider([cheap()]), max_extension=0.1)
+        self.assertEqual(res.ideas, [])
+        self.assertIn("stretched", res.symbols["SPY"]["status"])
+
+    def test_credit_budget_stops_chain_fetches(self):
+        p = FakeProvider([cheap()])
+        p.begin_scan = lambda: None
+        p.stats.credits = 10_000
+        res = scan(p, max_credits_per_scan=100)
+        self.assertEqual(p.chain_calls, 0)
+        self.assertTrue(any("Credit budget" in n for n in res.notes))
 
     def test_logged_position_not_recommended_again(self):
         c = cheap()

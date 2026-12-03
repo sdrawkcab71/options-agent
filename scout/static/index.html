@@ -48,21 +48,20 @@
   <h2 id="ideas-title">Ideas</h2>
   <div id="ideas"></div>
 
-  <div class="two-col">
-    <section>
-      <h2>Filter rejections (this scan)</h2>
-      <table id="rejections"></table>
-    </section>
-    <section>
-      <h2>Underlyings</h2>
-      <table id="symbols"></table>
-    </section>
-  </div>
-
   <section id="positions-section">
     <h2>Trades I entered (log only)</h2>
     <table id="positions"></table>
   </section>
+
+  <details class="panel">
+    <summary>Filter rejections (this scan)</summary>
+    <table id="rejections"></table>
+  </details>
+  <details class="panel">
+    <summary>All names scanned: trend, volatility, events</summary>
+    <table id="symbols"></table>
+  </details>
+
 
   <section>
     <h2>Alerts</h2>

@@ -1,6 +1,6 @@
 # Options Scout — project rules
 
-A local web app that scans options data, shows **up to 5** ideas (calls or puts)
+A local web app that scans options data, shows **up to 10** ideas (calls or puts)
 with analysis, and raises alerts. The human reviews each idea and enters it by
 hand in Fidelity. The app is research only.
 
@@ -13,7 +13,8 @@ hand in Fidelity. The app is research only.
 
 1. **No order placement, broker login, or broker website automation.** Ever.
 2. **Stale or missing data means no recommendation** (the only exception is the
-   clearly labelled watchlist mode). **Never pad the list to 5.**
+   clearly labelled watchlist mode). **Never pad the list.** Hard cap: 10 ideas
+   (raised from 5 at the user's request, 2026-12-03).
 3. Label demo data as **SYNTHETIC**. Label every idea as **not financial advice**.
 4. Always show the reminder: **complete Deloitte independence checks and
    pre-clearance before any trade.**
@@ -43,16 +44,28 @@ hand in Fidelity. The app is research only.
 
 ## Starting rules (editable in `rules.toml`; these are untested guesses)
 
-- Symbols: SPY, QQQ, IWM (SPX later). Top 5 ideas, max 2 per symbol.
-- Account size: placeholder 25000. Max risk 1% per trade, 5% total open.
+- Universe: ~60 liquid optionable US stocks + ETFs (`[universe] symbols`, `etfs`).
+  Single-stock ideas carry a "check Deloitte restricted list" tag.
+- Top 10 ideas, max 1 per symbol. Ideas are a menu: each is sized on its own, with a
+  note when taking them all would exceed the total open risk cap.
+- Account size 5000. Max risk 5% per trade, 15% total open (logged positions count).
 - Direction: price > SMA20 > SMA50 → calls; price < SMA20 < SMA50 → puts;
-  otherwise no ideas for that symbol.
-- Buying options: 14–45 DTE, delta 0.35–0.60, IV / 20-day realized vol ≤ 1.4.
+  otherwise no ideas for that symbol. Skip if price is > 2 typical moves from SMA20
+  (don't chase).
+- Bought leg: 14–45 DTE, delta 0.35–0.60.
+- Structure by IV / 20-day realized vol: ≤ 1.4 both an outright long and a debit
+  spread are candidates (the score favours spreads above 1.15); 1.4–2.0 debit spread
+  only; > 2.0 no trade. Spread: sold leg delta 0.15–0.35, same expiry, reward/risk ≥ 1.
+  Pick the structure that fits the per-trade budget, then the higher score.
+- Events: skip expiries after a known earnings date, or where the ATM IV term structure
+  implies an event (forward vol > 1.35× the near expiry).
+- Entry: limit at mid; "don't pay above" = mid + 3%, never above the natural price.
 - Liquidity: OI ≥ 500, volume ≥ 100, bid/ask spread ≤ 8% of mid,
-  live quote age ≤ 20 minutes.
-- Exits: +50% target, −35% stop, close at 7 DTE.
-- VIX regimes: < 15 / 15–25 / > 25. No new long options above 30.
-  No VIX value → no ideas.
+  live quote age ≤ 20 minutes (both legs of a spread).
+- Exits: +50% target, −35% stop, close at 7 DTE (on the spread value for spreads).
+- VIX regimes: < 15 / 15–25 / > 25. Above 30: no new outright long options (debit
+  spreads still allowed). No VIX value → no ideas.
+- Credit budget: stop fetching chains past `max_credits_per_scan` (default 4000).
 - Optional second strategy (off by default): credit spreads, 21–45 DTE,
   short delta 0.10–0.20, $5 wide, take profit at 50% of credit, stop at a loss
   of 200% of credit, close at 10 DTE.
@@ -83,7 +96,7 @@ filter rejected.
 - Tests: `python -m unittest discover -s tests -t .`
 - App code is in `scout/`; rules in `rules.toml`; runtime data in `scout_data/` (git-ignored).
 - The Settings panel (`/api/settings`, CSRF-protected) edits `rules.toml` in place; `config.validate`
-  enforces the hard rules (max 5 ideas, refresh >= 30 s, watchlist <= 4 days, no 0DTE).
+  enforces the hard rules (max 10 ideas, refresh >= 30 s, watchlist <= 4 days, no 0DTE).
 - `agent.py`, `server.py`, `src/` are the legacy app; don't mix them with Options Scout.
 
 ## Verified data facts (2026-12-03, re-check docs before relying on them)

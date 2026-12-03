@@ -78,3 +78,9 @@ footer { text-align: center; color: var(--muted); font-size: 12px; padding: 16px
 .set-row .help { grid-column: 1 / -1; font-size: 11px; color: var(--muted); }
 .set-row.wide-input { grid-template-columns: 1fr 180px; }
 .box.ok { background: #e9f7ee; border: 1px solid #b6e0c3; }
+
+.tag.warn { background: #fff1b8; color: #6b5200; }
+.card h4 { margin: 12px 0 2px; font-size: 13px; text-transform: uppercase; letter-spacing: .03em; color: var(--muted); }
+details.panel { background: var(--card); border: 1px solid var(--line); border-radius: 8px; margin-top: 16px; }
+details.panel summary { cursor: pointer; padding: 10px 14px; font-weight: 600; }
+details.panel table { border: 0; border-top: 1px solid var(--line); border-radius: 0; }

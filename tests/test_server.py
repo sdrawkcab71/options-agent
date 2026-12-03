@@ -110,7 +110,7 @@ class ServerTests(unittest.TestCase):
         no_csrf = dict(h)
         del no_csrf["X-CSRF-Token"]
         self.assertEqual(self.req("POST", "/api/settings", {"values": {"universe.max_ideas": "2"}}, no_csrf)[0], 403)
-        s, b, _ = self.req("POST", "/api/settings", {"values": {"universe.max_ideas": "9"}}, h)
+        s, b, _ = self.req("POST", "/api/settings", {"values": {"universe.max_ideas": "11"}}, h)
         self.assertEqual(s, 400)
         self.assertIn("hard rule", json.loads(b)["error"])
         s, b, _ = self.req("POST", "/api/settings", {"values": {"universe.max_ideas": "2"}}, h)
