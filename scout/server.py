@@ -149,6 +149,7 @@ class App:
                 "max_total_open_risk": r.max_total_open_risk,
                 "risk_basis": r.risk_basis,
                 "symbols": r.symbols,
+                "max_ideas": r.max_ideas,
                 "credit_spreads": r.credit_spreads.enabled,
                 "target_pct": r.target_pct, "stop_pct": r.stop_pct, "time_exit_dte": r.time_exit_dte,
             },

@@ -75,7 +75,7 @@ function renderBanners(s) {
     b.textContent = "LIVE MODE: scans every 15 minutes during market hours (9:30-16:00 ET). Stale or missing data means no recommendation.";
   }
   $("positions-section").classList.toggle("hidden", s.mode === "watchlist");
-  $("ideas-title").textContent = s.mode === "watchlist" ? "Areas to look at (not tradable)" : "Ideas (up to 5, never padded)";
+  $("ideas-title").textContent = s.mode === "watchlist" ? "Areas to look at (not tradable)" : `Ideas (up to ${s.rules.max_ideas}, never padded)`;
 }
 
 function renderStatus(s) {
