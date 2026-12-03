@@ -1,5 +1,6 @@
 """Security and rate-limit behaviour of the local server (runs the real server on a free port)."""
 import http.client
+import shutil
 import json
 import tempfile
 import threading
@@ -9,6 +10,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
+from scout import config
 from scout import server as srv
 from scout.providers.demo import DemoProvider
 
@@ -17,9 +19,13 @@ class ServerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
+        cls.rules_path = Path(cls.tmp.name) / "rules.toml"
+        shutil.copy(Path(__file__).resolve().parent.parent / "rules.toml", cls.rules_path)
+        cls.cfg_patch = mock.patch.object(config, "DATA_DIR", Path(cls.tmp.name) / "data")
+        cls.cfg_patch.start()
         with mock.patch.object(srv, "DATA_DIR", Path(cls.tmp.name)):
             p = DemoProvider()
-            cls.app = srv.App("demo", p, p, None, port=0)
+            cls.app = srv.App("demo", p, p, cls.rules_path, port=0)
         cls.httpd = ThreadingHTTPServer((srv.HOST, 0), None)
         cls.app.port = cls.httpd.server_address[1]
         cls.httpd.RequestHandlerClass = srv.make_handler(cls.app)
@@ -30,6 +36,7 @@ class ServerTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.httpd.shutdown()
         cls.httpd.server_close()
+        cls.cfg_patch.stop()
         cls.tmp.cleanup()
 
     def req(self, method, path, body=None, headers=None, host=None):
@@ -93,6 +100,23 @@ class ServerTests(unittest.TestCase):
 
     def test_preflight_refused(self):
         self.assertEqual(self.req("OPTIONS", "/api/refresh")[0], 403)
+
+    def test_settings_get_and_post(self):
+        status, body, _ = self.req("GET", "/api/settings")
+        self.assertEqual(status, 200)
+        fields = json.loads(body)["fields"]
+        self.assertTrue(any(f["key"] == "account_size" for f in fields))
+        h = self.good_headers()
+        no_csrf = dict(h)
+        del no_csrf["X-CSRF-Token"]
+        self.assertEqual(self.req("POST", "/api/settings", {"values": {"universe.max_ideas": "2"}}, no_csrf)[0], 403)
+        s, b, _ = self.req("POST", "/api/settings", {"values": {"universe.max_ideas": "9"}}, h)
+        self.assertEqual(s, 400)
+        self.assertIn("hard rule", json.loads(b)["error"])
+        s, b, _ = self.req("POST", "/api/settings", {"values": {"universe.max_ideas": "2"}}, h)
+        self.assertEqual(s, 200, b)
+        self.assertEqual(self.app.rules.max_ideas, 2)
+        self.assertIn("max_ideas = 2", self.rules_path.read_text())
 
     def test_refresh_rate_limit_and_logging(self):
         h = self.good_headers()

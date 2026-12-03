@@ -90,6 +90,16 @@ Runs only during market hours (9:30-16:00 ET, trading days). Scans at startup, e
 | `--rules myrules.toml` | use a different rules file |
 | `--no-browser` | don't open a browser tab |
 
+### Change the rules
+
+Click **Settings** at the top of the page. Changed fields are highlighted, and the panel shows
+the resulting dollar risk per trade and total. **Save** writes to `rules.toml` and keeps its
+comments; the old file is saved as `scout_data/rules.backup.toml`. **Save & rescan** also starts
+a scan (still limited to one every 30 s). Invalid values and anything that would break a
+hard rule are refused and nothing is written: for example, more than 5 ideas, refresh under
+30 s, watchlist data older than 4 days, or 0DTE. You can still edit `rules.toml` in a text
+editor; the change applies on the next scan.
+
 ### Run the tests
 
 ```powershell

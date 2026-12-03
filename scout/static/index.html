@@ -12,6 +12,7 @@
 <header>
   <div class="brand">Options Scout <span id="mode-pill" class="pill"></span></div>
   <div class="actions">
+    <button id="settings-btn" type="button">Settings</button>
     <button id="notify-btn" type="button">Enable pop-ups</button>
     <button id="refresh-btn" type="button" class="primary">Refresh</button>
   </div>
@@ -27,6 +28,19 @@
 </div>
 
 <main>
+  <section id="settings" class="settings hidden" aria-label="Settings">
+    <div class="settings-head">
+      <h2>Settings <small>saved to rules.toml; every value is an untested guess</small></h2>
+      <div>
+        <button id="settings-save" type="button" class="primary">Save</button>
+        <button id="settings-save-scan" type="button">Save &amp; rescan</button>
+        <button id="settings-close" type="button">Close</button>
+      </div>
+    </div>
+    <div id="settings-msg" class="box hidden"></div>
+    <div id="settings-summary" class="settings-summary"></div>
+    <form id="settings-form" autocomplete="off"></form>
+  </section>
   <section class="status" id="status"></section>
   <section id="errors" class="box error hidden"></section>
   <section id="notes" class="box note hidden"></section>

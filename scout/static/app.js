@@ -275,5 +275,101 @@ $("notify-btn").addEventListener("click", async () => {
 });
 updateNotifyButton();
 
+// ---------- settings ----------------------------------------------------
+let settingsFields = [];
+
+function fieldValueText(f) {
+  if (Array.isArray(f.value)) return f.value.join(", ");
+  return String(f.value);
+}
+
+function settingsMsg(text, ok) {
+  const m = $("settings-msg");
+  m.className = "box " + (ok ? "ok" : "error");
+  m.textContent = text;
+}
+
+function updateSummary() {
+  const get = (name) => {
+    const i = document.querySelector(`[data-name="${name}"]`);
+    return i ? Number(i.value) : NaN;
+  };
+  const acct = get("account.account_size");
+  const per = acct * get("account.max_risk_per_trade_pct") / 100;
+  const tot = acct * get("account.max_total_open_risk_pct") / 100;
+  $("settings-summary").textContent = isFinite(per) && isFinite(tot)
+    ? `With these values: ${money(per)} max risk per trade, ${money(tot)} max total open risk.`
+    : "";
+}
+
+function renderSettings(fields) {
+  settingsFields = fields;
+  const form = $("settings-form");
+  form.replaceChildren();
+  const groups = new Map();
+  for (const f of fields) {
+    if (!groups.has(f.section)) {
+      const fs = el("fieldset", {}, el("legend", {}, f.section_title));
+      groups.set(f.section, fs);
+      form.append(fs);
+    }
+    const name = f.section + "." + f.key;
+    const id = "set-" + name.replace(".", "-");
+    let input;
+    if (f.kind === "bool") {
+      input = el("input", {type: "checkbox", id});
+      input.checked = !!f.value;
+    } else if (f.choices) {
+      input = el("select", {id}, f.choices.map((c) => el("option", {value: c}, c)));
+      input.value = f.value;
+    } else if (f.kind === "int" || f.kind === "float") {
+      input = el("input", {type: "number", id, step: f.kind === "int" ? "1" : "any", value: String(f.value)});
+    } else {
+      input = el("input", {type: "text", id, value: fieldValueText(f)});
+    }
+    input.dataset.name = name;
+    input.dataset.kind = f.kind;
+    input.dataset.orig = f.kind === "bool" ? String(!!f.value) : fieldValueText(f);
+    input.addEventListener("input", () => {
+      const now = input.type === "checkbox" ? String(input.checked) : input.value;
+      input.classList.toggle("changed", now !== input.dataset.orig);
+      updateSummary();
+    });
+    input.addEventListener("change", () => input.dispatchEvent(new Event("input")));
+    const row = el("div", {class: "set-row" + (f.kind.startsWith("list") ? " wide-input" : "")},
+      el("label", {for: id}, f.label), input, f.help ? el("div", {class: "help"}, f.help) : null);
+    groups.get(f.section).append(row);
+  }
+  updateSummary();
+}
+
+async function openSettings() {
+  $("settings").classList.remove("hidden");
+  $("settings-msg").classList.add("hidden");
+  const r = await fetch("/api/settings", {credentials: "same-origin"});
+  if (!r.ok) { settingsMsg("Could not load settings (HTTP " + r.status + ").", false); return; }
+  renderSettings((await r.json()).fields);
+  $("settings").scrollIntoView({behavior: "smooth", block: "start"});
+}
+
+async function saveSettings(rescan) {
+  const values = {};
+  for (const input of document.querySelectorAll("#settings-form [data-name]")) {
+    values[input.dataset.name] = input.type === "checkbox" ? input.checked : input.value;
+  }
+  const r = await post("/api/settings", {values, rescan});
+  if (!r.ok) { settingsMsg(r.data.error || ("HTTP " + r.status), false); return; }
+  renderSettings(r.data.fields);
+  settingsMsg(r.data.message, true);
+  poll();
+}
+
+$("settings-btn").addEventListener("click", () => {
+  if ($("settings").classList.contains("hidden")) openSettings(); else $("settings").classList.add("hidden");
+});
+$("settings-close").addEventListener("click", () => $("settings").classList.add("hidden"));
+$("settings-save").addEventListener("click", () => saveSettings(false));
+$("settings-save-scan").addEventListener("click", () => saveSettings(true));
+
 poll();
 setInterval(poll, 5000);

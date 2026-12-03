@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, urlparse
 from . import alerts as alerts_mod
 from . import exits
 from .clock import is_regular_session, now_ny
-from .config import DATA_DIR, Rules, RulesError, load_rules
+from .config import DATA_DIR, Rules, RulesError, load_rules, save_settings, settings_schema
 from .positions import PositionStore, check_position
 from .scanner import DEMO, LIVE, WATCHLIST, max_age_for, run_scan
 
@@ -214,6 +214,8 @@ def make_handler(app: App):
                 f = STATIC / url.path.rsplit("/", 1)[-1]
                 ctype = "text/javascript" if f.suffix == ".js" else "text/css"
                 self._send(200, f.read_bytes(), ctype + "; charset=utf-8")
+            elif url.path == "/api/settings":
+                self._json(200, {"fields": settings_schema(app.rules)})
             elif url.path == "/api/state":
                 try:
                     after = int(parse_qs(url.query).get("after", ["0"])[0])
@@ -286,6 +288,28 @@ def make_handler(app: App):
                     self._json(400, {"error": f"bad input: {e}"})
                     return
                 self._json(200, {"ok": True, "position": pos})
+            elif path == "/api/settings":
+                values = body.get("values")
+                if not isinstance(values, dict) or len(values) > 100:
+                    self._json(400, {"error": "bad settings payload"})
+                    return
+                try:
+                    with app._scan_lock:          # don't change rules mid-scan
+                        app.rules = save_settings(app.rules_path, values)
+                        app.rules_error = None
+                except RulesError as e:
+                    self._json(400, {"error": str(e)})
+                    return
+                except OSError as e:
+                    self._json(500, {"error": f"could not write rules.toml: {e}"})
+                    return
+                msg = "Saved to rules.toml."
+                if body.get("rescan"):
+                    ok, scan_msg = app.request_scan("settings saved")
+                    msg += " " + scan_msg
+                else:
+                    msg += " Applies on the next scan."
+                self._json(200, {"ok": True, "message": msg, "fields": settings_schema(app.rules)})
             elif path == "/api/positions/close":
                 if app.positions is None or not app.positions.close(str(body.get("id", ""))):
                     self._json(404, {"error": "no such open position"})

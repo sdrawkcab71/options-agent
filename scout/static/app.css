@@ -61,3 +61,20 @@ td.num { text-align: right; font-variant-numeric: tabular-nums; }
 .toast { background: #172033; color: #fff; padding: 10px 14px; border-radius: 8px; max-width: 380px; box-shadow: 0 4px 16px rgba(0,0,0,.25); }
 .toast b { display: block; }
 footer { text-align: center; color: var(--muted); font-size: 12px; padding: 16px; }
+
+.settings { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; margin-bottom: 14px; }
+.settings-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+.settings-head h2 { margin: 0; }
+.settings-head small { font-weight: 400; color: var(--muted); font-size: 12px; margin-left: 6px; }
+.settings-summary { margin: 8px 0; color: var(--muted); }
+#settings-form { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 12px; }
+#settings-form fieldset { border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; margin: 0; }
+#settings-form legend { font-weight: 600; padding: 0 4px; }
+.set-row { display: grid; grid-template-columns: 1fr 120px; gap: 2px 10px; align-items: center; padding: 4px 0; }
+.set-row label { font-size: 13px; }
+.set-row input, .set-row select { width: 100%; padding: 4px 6px; border: 1px solid var(--line); border-radius: 5px; font: inherit; }
+.set-row input[type=checkbox] { width: auto; justify-self: start; }
+.set-row input.changed, .set-row select.changed { border-color: var(--accent); background: #eef4ff; }
+.set-row .help { grid-column: 1 / -1; font-size: 11px; color: var(--muted); }
+.set-row.wide-input { grid-template-columns: 1fr 180px; }
+.box.ok { background: #e9f7ee; border: 1px solid #b6e0c3; }

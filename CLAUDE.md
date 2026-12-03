@@ -38,7 +38,7 @@ hand in Fidelity. The app is research only.
 
 - Market Data (`api.marketdata.app`), `Authorization: Bearer <token>`.
   Treat HTTP **200 and 203** as success (203 = cached/delayed data).
-- Keep the data adapter swappable (`scout/data/` provider interface).
+- Keep the data adapter swappable (`scout/providers/base.py` provider interface).
 - Measure and display API credits used per scan.
 
 ## Starting rules (editable in `rules.toml`; these are untested guesses)
@@ -82,6 +82,8 @@ filter rejected.
 - Run: `python -m scout --demo` / `--watchlist` / (no flag = live). Windows: `py -m scout ...`.
 - Tests: `python -m unittest discover -s tests -t .`
 - App code is in `scout/`; rules in `rules.toml`; runtime data in `scout_data/` (git-ignored).
+- The Settings panel (`/api/settings`, CSRF-protected) edits `rules.toml` in place; `config.validate`
+  enforces the hard rules (max 5 ideas, refresh >= 30 s, watchlist <= 4 days, no 0DTE).
 - `agent.py`, `server.py`, `src/` are the legacy app; don't mix them with Options Scout.
 
 ## Verified data facts (2026-12-03, re-check docs before relying on them)
