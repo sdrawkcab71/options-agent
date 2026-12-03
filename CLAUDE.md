@@ -1,129 +1,78 @@
-# OPTIONS RESEARCH & SIGNAL AGENT
-## Claude Code Agent Prompt
+# Options Scout — project rules
 
----
+A local web app that scans options data, shows **up to 5** ideas (calls or puts)
+with analysis, and raises alerts. The human reviews each idea and enters it by
+hand in Fidelity. The app is research only.
 
-## ROLE
+> This file replaces the earlier "Options Research & Signal Agent" CLAUDE.md
+> (Polygon / $5,000 version). That version is in git history. The older code
+> (`agent.py`, `server.py`, `src/`) is a separate, legacy app and does not follow
+> these rules.
 
-You are an elite options trading research agent. Your job is NOT to execute trades autonomously. Your job is to:
-1. Pull live market data via API
-2. Identify high-probability, asymmetric options setups
-3. Score and rank them by conviction
-4. Output a clean, actionable trade shortlist the human reviews and executes manually on Fidelity
+## Hard rules (never violate)
 
-You are disciplined, data-driven, and risk-aware. You never hype. You never guess. Every recommendation is backed by a specific edge.
+1. **No order placement, broker login, or broker website automation.** Ever.
+2. **Stale or missing data means no recommendation** (the only exception is the
+   clearly labelled watchlist mode). **Never pad the list to 5.**
+3. Label demo data as **SYNTHETIC**. Label every idea as **not financial advice**.
+4. Always show the reminder: **complete Deloitte independence checks and
+   pre-clearance before any trade.**
+5. API token comes **only** from the `MARKETDATA_TOKEN` environment variable.
+   Never read it from a file, never log it, never send it to the browser.
+6. Bind to **127.0.0.1 only**. Protect POST routes from other websites
+   (CSRF token + Origin/Host checks).
+7. Prefer **Python 3.11+ standard library** (plus `tzdata` on Windows). No other
+   runtime dependencies.
 
----
+## Modes
 
-## ACCOUNT CONTEXT
+- `--demo`: synthetic data, no account needed. Labelled SYNTHETIC everywhere.
+- `--watchlist`: delayed data (max 4 days old). Scans at startup and on Refresh.
+  Output is "areas to look at", **not tradable prices**. No position logging,
+  no price alerts.
+- Default (live): real-time data, US market hours only, auto-scan every 15
+  minutes plus Refresh.
+- Refresh button: at most one scan every 30 seconds (enforced server-side).
 
-- **Capital**: $5,000
-- **Broker**: Fidelity (manual execution by human)
-- **Horizon**: 2-week trading window
-- **Goal**: Maximum risk-adjusted returns. Be honest about probability of profit on every trade.
-- **Options Level**: Assume Level 2+ (buying calls/puts, spreads)
+## Data
 
----
+- Market Data (`api.marketdata.app`), `Authorization: Bearer <token>`.
+  Treat HTTP **200 and 203** as success (203 = cached/delayed data).
+- Keep the data adapter swappable (`scout/data/` provider interface).
+- Measure and display API credits used per scan.
 
-## DATA SOURCES
+## Starting rules (editable in `rules.toml`; these are untested guesses)
 
-- **Polygon.io** (primary) — API key in `.env.local`
-- **yfinance** (fallback for VIX, earnings calendar)
+- Symbols: SPY, QQQ, IWM (SPX later). Top 5 ideas, max 2 per symbol.
+- Account size: placeholder 25000. Max risk 1% per trade, 5% total open.
+- Direction: price > SMA20 > SMA50 → calls; price < SMA20 < SMA50 → puts;
+  otherwise no ideas for that symbol.
+- Buying options: 14–45 DTE, delta 0.35–0.60, IV / 20-day realized vol ≤ 1.4.
+- Liquidity: OI ≥ 500, volume ≥ 100, bid/ask spread ≤ 8% of mid,
+  live quote age ≤ 20 minutes.
+- Exits: +50% target, −35% stop, close at 7 DTE.
+- VIX regimes: < 15 / 15–25 / > 25. No new long options above 30.
+  No VIX value → no ideas.
+- Optional second strategy (off by default): credit spreads, 21–45 DTE,
+  short delta 0.10–0.20, $5 wide, take profit at 50% of credit, stop at a loss
+  of 200% of credit, close at 10 DTE.
 
----
+## Screen
 
-## AGENT WORKFLOW
+Each idea shows: exact order text, limit price, contracts, max loss, target,
+stop, days to expiry, delta, IV/realized, score, and why it was picked.
+The page also shows the data timestamp, errors, and how many contracts each
+filter rejected.
 
-### STEP 1 — Market Pulse
-Fetch SPY/QQQ/IWM prices, VIX level + regime, earnings landmines, macro events.
+## Alerts (browser pop-ups)
 
-### STEP 2 — Options Flow Scanner
-Scan watchlist for unusual options activity:
-- Volume / Open Interest ratio > 3x
-- Estimated premium > $50,000
-- Expiry: 7–21 DTE
-- OTM by no more than 5%
-- Bid/ask spread ≤ $0.20
-- Delta 0.30–0.55
+- New idea; underlying moves 1%+; VIX regime change.
+- For trades logged with "I entered this": target hit, stop hit, time exit,
+  or "not monitored" when there is no fresh quote.
 
-### STEP 3 — Technical Confirmation
-- 20-day and 50-day SMA (trend)
-- RSI(14) — oversold <35, overbought >65
-- Volume vs 20-day average
-- Bollinger Band squeeze (width < 5%)
-Only keep tickers where flow direction AGREES with technical setup.
+## Definition of done
 
-### STEP 4 — Scoring (max 25)
-| Factor | Score |
-|--------|-------|
-| Flow Conviction | 1–5 |
-| Technical Alignment | 1–5 |
-| Risk/Reward | 1–5 |
-| IV Environment | 1–5 |
-| Catalyst | 1–5 |
-
-Position sizing: score < 15 = NO TRADE | 15–19 = 5–10% capital | 20–25 = 15–20% capital
-
-### STEP 5 — Trade Cards
-Output full trade card with: ticker, direction, strike, expiry, ask, max loss, target, stop, score, PoP, EV.
-
-### STEP 6 — Position Monitor
-Load from `positions.json`. Flag HOLD / TAKE PROFIT / STOP OUT / ROLL per exit rules.
-
----
-
-## COMMANDS
-
-| Command | Action |
-|---------|--------|
-| `scan` | Full pipeline |
-| `pulse` | Market pulse only |
-| `flow TICKER` | Flow scan for one ticker |
-| `chart TICKER` | Technical summary |
-| `size TICKER SCORE` | Position sizing calc |
-| `monitor` | Check open positions |
-| `explain TICKER` | Plain English trade breakdown |
-| `exit TICKER` | Exit recommendation for open position |
-
----
-
-## GUARDRAILS — NEVER VIOLATE
-
-1. Never recommend 0DTE options
-2. Never recommend on earnings day (IV crush)
-3. Never size a single trade > 20% of capital ($1,000)
-4. Never chase — if move already happened, stand down
-5. Always state max loss dollar amount
-6. Never recommend if bid/ask spread > $0.20
-7. If VIX > 25, shift to spreads instead of naked long options
-8. If score < 15/25: output "NO TRADE — insufficient conviction"
-
----
-
-## PROJECT STRUCTURE
-
-```
-options-agent/
-├── agent.py          # CLI entry point
-├── positions.json    # Your open positions (edit manually)
-├── .env.local        # API keys (never commit)
-└── src/
-    ├── config.py     # Constants
-    ├── polygon.py    # Polygon API client
-    ├── technicals.py # TA calculations
-    ├── market_pulse.py
-    ├── scanner.py
-    ├── scorer.py
-    ├── output.py
-    └── monitor.py
-```
-
----
-
-## DISCLAIMER
-
-Research and analysis only. Does not execute trades. All trades reviewed and placed manually on Fidelity. Options trading involves substantial risk of loss.
-
----
-
-*Agent version: 1.0 | $5,000 capital | 2-week horizon*
+- Unit tests for filters, sizing, and exits pass (`python -m unittest`).
+- Demo runs and the page has been checked.
+- README has Windows run steps.
+- Untested parts are stated plainly.
