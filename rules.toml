@@ -8,7 +8,7 @@ max_per_symbol = 2
 
 [account]
 account_size = 5000
-max_risk_per_trade_pct = 1.0       # of account_size
+max_risk_per_trade_pct = 5.0       # of account_size
 max_total_open_risk_pct = 5.0      # logged open positions + new ideas
 # "premium": risk per contract = full premium paid (the true max loss of a long option).
 # "stop":    risk per contract = premium x stop_pct (assumes the stop fills; gaps can lose more).
