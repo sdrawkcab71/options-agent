@@ -22,3 +22,6 @@ positions.json
 Thumbs.db
 .vscode/
 .idea/
+
+# Options Scout runtime data
+scout_data/

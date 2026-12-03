@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="csrf-token" content="{{CSRF}}">
+<meta name="scout-mode" content="{{MODE}}">
+<title>Options Scout</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header>
+  <div class="brand">Options Scout <span id="mode-pill" class="pill"></span></div>
+  <div class="actions">
+    <button id="notify-btn" type="button">Enable pop-ups</button>
+    <button id="refresh-btn" type="button" class="primary">Refresh</button>
+  </div>
+</header>
+
+<div id="mode-banner" class="banner"></div>
+<div class="banner warn" id="compliance">
+  <strong>Before any trade:</strong> complete Deloitte independence checks and pre-clearance.
+</div>
+<div class="banner muted">
+  Research only. Nothing here places orders or connects to a broker; you enter trades yourself in Fidelity.
+  <strong>Ideas are not financial advice.</strong> Options can lose 100% of the premium paid.
+</div>
+
+<main>
+  <section class="status" id="status"></section>
+  <section id="errors" class="box error hidden"></section>
+  <section id="notes" class="box note hidden"></section>
+
+  <h2 id="ideas-title">Ideas</h2>
+  <div id="ideas"></div>
+
+  <div class="two-col">
+    <section>
+      <h2>Filter rejections (this scan)</h2>
+      <table id="rejections"></table>
+    </section>
+    <section>
+      <h2>Underlyings</h2>
+      <table id="symbols"></table>
+    </section>
+  </div>
+
+  <section id="positions-section">
+    <h2>Trades I entered (log only)</h2>
+    <table id="positions"></table>
+  </section>
+
+  <section>
+    <h2>Alerts</h2>
+    <ul id="alerts" class="alerts"></ul>
+  </section>
+</main>
+<div id="toasts"></div>
+<footer>Options Scout runs on 127.0.0.1 only. Not financial advice. Rules live in rules.toml (untested starting guesses).</footer>
+<script src="/static/app.js"></script>
+</body>
+</html>

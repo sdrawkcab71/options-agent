@@ -76,3 +76,23 @@ filter rejected.
 - Demo runs and the page has been checked.
 - README has Windows run steps.
 - Untested parts are stated plainly.
+
+## Project layout and commands
+
+- Run: `python -m scout --demo` / `--watchlist` / (no flag = live). Windows: `py -m scout ...`.
+- Tests: `python -m unittest discover -s tests -t .`
+- App code is in `scout/`; rules in `rules.toml`; runtime data in `scout_data/` (git-ignored).
+- `agent.py`, `server.py`, `src/` are the legacy app; don't mix them with Options Scout.
+
+## Verified data facts (2026-12-03, re-check docs before relying on them)
+
+- Market Data responses are parallel arrays; `s` is `ok` / `no_data` / `error`.
+  204 = cache miss (mode=cached only). 404 with `no_data` = nothing for that symbol.
+- Credits: `X-Api-Ratelimit-Consumed/Remaining/Limit/Reset` headers. Option chain =
+  1 credit per contract returned with prices. Daily limits reset 9:30 AM ET.
+- Free (100/day) and trial plans (Starter Trial 10,000/day) get only the last closed
+  session; `mode=live` returns 402. Starter = 15-min delayed options; Trader = real-time.
+- One IP at a time: a new IP gets 403 for ~5 minutes.
+- No VIX/index endpoint at Market Data. VIX comes from Cboe (`cdn.cboe.com`, which redirects
+  to `cdn-api.cboe.com`). The history CSV works; the intraday JSON was blocked by a
+  Cloudflare check from a cloud sandbox and is untested from a home PC.

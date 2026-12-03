@@ -1,0 +1,71 @@
+# Options Scout rules. EVERY number here is an untested starting guess.
+# Edit freely; restart the app (or press Refresh) to apply.
+
+[universe]
+symbols = ["SPY", "QQQ", "IWM"]   # SPX later
+max_ideas = 5                      # never padded: fewer is fine, zero is fine
+max_per_symbol = 2
+
+[account]
+account_size = 25000               # placeholder: set to your real number
+max_risk_per_trade_pct = 1.0       # of account_size
+max_total_open_risk_pct = 5.0      # logged open positions + new ideas
+# "premium": risk per contract = full premium paid (the true max loss of a long option).
+# "stop":    risk per contract = premium x stop_pct (assumes the stop fills; gaps can lose more).
+risk_basis = "premium"
+
+[direction]
+sma_fast = 20
+sma_slow = 50
+# price > SMA20 > SMA50 => calls; price < SMA20 < SMA50 => puts; otherwise nothing
+
+[long_options]
+min_dte = 14
+max_dte = 45
+min_delta = 0.35
+max_delta = 0.60
+max_iv_to_realized = 1.4
+realized_vol_days = 20
+
+[liquidity]
+min_open_interest = 500
+min_volume = 100
+max_spread_pct_of_mid = 8.0
+max_quote_age_minutes = 20         # live mode only; watchlist uses [modes].watchlist_max_age_days
+
+[exits]
+target_pct = 50                    # take profit at +50% of premium
+stop_pct = 35                      # stop at -35% of premium
+time_exit_dte = 7                  # close at 7 days to expiry
+
+[vix]
+low = 15                           # below = "low"
+high = 25                          # above = "high"; between = "normal"
+no_new_longs_above = 30
+max_age_minutes_live = 30          # live mode: older VIX = no ideas
+
+[alerts]
+underlying_move_pct = 1.0
+
+[modes]
+auto_scan_minutes = 15             # live mode, market hours only
+refresh_min_seconds = 30
+watchlist_max_age_days = 4
+
+[data]
+# Credits: Market Data charges 1 credit per option contract returned with prices.
+# These server-side filters keep the chain small. One expiration nearest each target DTE.
+chain_dte_targets = [21, 30, 40]
+chain_delta_range = [0.30, 0.65]   # a bit wider than the rule so rejections are visible
+candles_countback = 80
+
+[credit_spreads]
+enabled = false                    # optional second strategy
+min_dte = 21
+max_dte = 45
+short_delta_min = 0.10
+short_delta_max = 0.20
+width = 5
+take_profit_pct_of_credit = 50
+stop_loss_pct_of_credit = 200
+time_exit_dte = 10

@@ -1,0 +1,279 @@
+"use strict";
+// Options Scout front end. Plain JS, no external libraries. All data is inserted
+// with textContent (never innerHTML) so nothing from the data feed can run as code.
+
+const CSRF = document.querySelector('meta[name="csrf-token"]').content;
+const MODE = document.querySelector('meta[name="scout-mode"]').content;
+let lastAlertId = null;
+let state = null;
+let editing = false; // pause re-rendering cards while the user types in a form
+
+function el(tag, attrs, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k === "class") n.className = v;
+    else if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
+    else n.setAttribute(k, v);
+  }
+  for (const kid of kids.flat()) {
+    if (kid === null || kid === undefined) continue;
+    n.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+  }
+  return n;
+}
+const $ = (id) => document.getElementById(id);
+const money = (x) => x === null || x === undefined ? "-" : "$" + Number(x).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
+const num = (x, d = 2) => x === null || x === undefined ? "-" : Number(x).toFixed(d);
+const pct = (x, d = 1) => x === null || x === undefined ? "-" : (Number(x) * 100).toFixed(d) + "%";
+function when(iso) {
+  if (!iso) return "-";
+  const d = new Date(iso);
+  return d.toLocaleString("en-US", {timeZone: "America/New_York", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"}) + " ET";
+}
+
+async function post(path, body) {
+  const r = await fetch(path, {
+    method: "POST",
+    headers: {"Content-Type": "application/json", "X-CSRF-Token": CSRF},
+    body: JSON.stringify(body || {}),
+    credentials: "same-origin",
+  });
+  let data = {};
+  try { data = await r.json(); } catch (e) { /* ignore */ }
+  return {ok: r.ok, status: r.status, data};
+}
+
+function toast(title, body) {
+  const t = el("div", {class: "toast"}, el("b", {}, title), body || "");
+  $("toasts").append(t);
+  setTimeout(() => t.remove(), 9000);
+}
+
+function popup(a) {
+  const prefix = state && state.synthetic ? "[SYNTHETIC] " : "";
+  if ("Notification" in window && Notification.permission === "granted") {
+    try { new Notification(prefix + a.title, {body: a.body + "\nNot financial advice.", tag: "scout-" + a.id}); } catch (e) { /* ignore */ }
+  }
+  toast(prefix + a.title, a.body);
+}
+
+// ---------- rendering -----------------------------------------------------
+function renderBanners(s) {
+  const pill = $("mode-pill");
+  pill.textContent = s.mode.toUpperCase();
+  pill.className = "pill " + s.mode;
+  const b = $("mode-banner");
+  if (s.mode === "demo") {
+    b.className = "banner synthetic";
+    b.textContent = "DEMO MODE: all prices, quotes and VIX values on this page are SYNTHETIC (made up). Do not trade from them.";
+  } else if (s.mode === "watchlist") {
+    b.className = "banner watchlist";
+    b.textContent = "WATCHLIST MODE: delayed data (up to 4 days old). These are areas to look at, NOT tradable prices. No position logging or price alerts.";
+  } else {
+    b.className = "banner";
+    b.textContent = "LIVE MODE: scans every 15 minutes during market hours (9:30-16:00 ET). Stale or missing data means no recommendation.";
+  }
+  $("positions-section").classList.toggle("hidden", s.mode === "watchlist");
+  $("ideas-title").textContent = s.mode === "watchlist" ? "Areas to look at (not tradable)" : "Ideas (up to 5, never padded)";
+}
+
+function renderStatus(s) {
+  const r = s.result;
+  const st = $("status");
+  st.replaceChildren();
+  const item = (label, value) => st.append(el("div", {}, el("span", {}, label), value));
+  item("Data:", s.provider + (s.synthetic ? " (SYNTHETIC)" : ""));
+  item("Last scan:", r ? when(r.finished || r.started) : (s.scanning ? "running..." : "none yet"));
+  item("Data as of:", r && r.data_as_of ? when(r.data_as_of) : "-");
+  if (r && r.vix) item("VIX:", `${num(r.vix.value)} (${r.vix_regime || "unusable"}) - ${r.vix.source}, ${when(r.vix.as_of)}`);
+  else item("VIX:", "none (no ideas without VIX)");
+  if (r) {
+    const st2 = r.stats;
+    let credits = `${st2.credits} credits, ${st2.requests} requests` + (s.synthetic ? " (simulated)" : "");
+    if (st2.credits_remaining !== null) credits += ` | ${st2.credits_remaining.toLocaleString()} of ${(st2.credits_limit || 0).toLocaleString()} left today`;
+    item("This scan:", credits);
+  }
+  item("Risk limits:", `${money(s.rules.max_risk_per_trade)} per trade, ${money(s.rules.max_total_open_risk)} total open (logged: ${money(s.open_risk)})`);
+  if (s.mode === "live") {
+    item("Market:", s.market_open_now ? "open" : "closed");
+    if (s.next_auto_scan_seconds !== null && s.market_open_now) item("Next auto scan:", Math.ceil(s.next_auto_scan_seconds / 60) + " min");
+  }
+  const btn = $("refresh-btn");
+  btn.disabled = s.scanning || s.refresh_wait > 0;
+  btn.textContent = s.scanning ? "Scanning..." : s.refresh_wait > 0 ? `Refresh (${Math.ceil(s.refresh_wait)}s)` : "Refresh";
+}
+
+function renderList(id, items) {
+  const box = $(id);
+  box.replaceChildren();
+  box.classList.toggle("hidden", !items || !items.length);
+  if (items && items.length) box.append(el("ul", {}, items.map((t) => el("li", {}, t))));
+}
+
+function ideaCard(idea, s) {
+  const synthetic = s.synthetic;
+  const watch = !idea.tradable;
+  const title = `${idea.underlying} ${idea.strategy.replace(/_/g, " ")} - ${idea.expiration} (${idea.dte} days)`;
+  const legs = idea.legs.map((l) => `${l.action} ${l.symbol}`).join(" / ");
+  const card = el("div", {class: "card" + (synthetic ? " synthetic" : "") + (watch ? " watch" : "")},
+    el("div", {class: "card-head"},
+      el("h3", {}, title,
+        synthetic ? el("span", {class: "tag synth"}, "SYNTHETIC") : null,
+        watch ? el("span", {class: "tag"}, "DELAYED - NOT TRADABLE") : null,
+        el("span", {class: "tag nfa"}, "Not financial advice")),
+      el("div", {class: "score", title: "0-100, heuristic; untested"}, "Score " + num(idea.score, 1))),
+    el("div", {class: "order"},
+      el("code", {}, idea.order_text),
+      idea.tradable ? el("button", {type: "button", onclick: () => {
+        navigator.clipboard && navigator.clipboard.writeText(idea.order_text).then(() => toast("Copied", "Order text copied. Enter it yourself in Fidelity."));
+      }}, "Copy") : null),
+  );
+  const isCredit = idea.strategy.endsWith("credit_spread");
+  const grid = el("div", {class: "grid"});
+  const cell = (label, value, cls) => grid.append(el("div", {class: cls || ""}, el("span", {}, label), value));
+  cell(isCredit ? "Limit credit" : (watch ? "Reference mid (delayed)" : "Limit price"), money(idea.limit_price));
+  cell(watch ? "Contracts (reference)" : "Contracts", idea.contracts);
+  cell("Max loss", money(idea.max_loss), "loss");
+  cell(isCredit ? "Target (spread value)" : "Target (+" + s.rules.target_pct + "%)", money(idea.target_price));
+  cell(isCredit ? "Stop (spread value)" : "Stop (-" + s.rules.stop_pct + "%)", money(idea.stop_price));
+  cell("Time exit by", idea.time_exit_date);
+  cell("Days to expiry", idea.dte);
+  cell(isCredit ? "Short delta" : "Delta", num(idea.delta, 2));
+  cell("IV / realized", idea.iv_to_realized === null ? "n/a" : num(idea.iv_to_realized, 2) + "x");
+  cell("Bid/ask spread", num(idea.spread_pct, 1) + "% of mid");
+  cell("Open int. / volume", `${(idea.open_interest || 0).toLocaleString()} / ${(idea.volume || 0).toLocaleString()}`);
+  cell("Quote time", when(idea.quote_time));
+  cell("Legs", legs, "wide");
+  card.append(grid);
+  card.append(el("ul", {class: "why"}, idea.why.map((w) => el("li", {}, w))));
+
+  if (idea.tradable && s.positions !== null) {
+    const fill = el("input", {type: "number", step: "0.01", min: "0.01", value: num(idea.limit_price), "aria-label": "Fill price",
+      onfocus: () => { editing = true; }, onblur: () => { editing = false; }});
+    const qty = el("input", {type: "number", step: "1", min: "1", value: idea.contracts, "aria-label": "Contracts",
+      onfocus: () => { editing = true; }, onblur: () => { editing = false; }});
+    const btn = el("button", {type: "button", onclick: async () => {
+      btn.disabled = true;
+      const r = await post("/api/positions", {idea_key: idea.key, fill_price: fill.value, contracts: qty.value});
+      btn.disabled = false;
+      editing = false;
+      if (r.ok) toast("Logged", "Position logged. Exit alerts will follow while quotes are fresh."); else toast("Not logged", r.data.error || ("HTTP " + r.status));
+      poll();
+    }}, "I entered this");
+    card.append(el("div", {class: "entered"},
+      el("span", {}, "After you place it in Fidelity, log your actual fill:"),
+      el("label", {}, (isCredit ? "credit " : "fill "), fill), el("label", {}, "contracts ", qty), btn));
+  }
+  return card;
+}
+
+function renderIdeas(s) {
+  if (editing) return;
+  const box = $("ideas");
+  box.replaceChildren();
+  const r = s.result;
+  if (!r) { box.append(el("div", {class: "empty"}, s.scanning ? "Scanning..." : "No scan yet.")); return; }
+  if (!r.ideas.length) {
+    box.append(el("div", {class: "empty"}, "NO TRADE. No idea passed every rule with fresh data. The list is never padded."));
+    return;
+  }
+  r.ideas.forEach((i) => box.append(ideaCard(i, s)));
+}
+
+function renderTables(s) {
+  const r = s.result;
+  const rej = $("rejections");
+  rej.replaceChildren(el("tr", {}, el("th", {}, "Filter"), el("th", {}, "Contracts rejected")));
+  if (r) {
+    const entries = Object.entries(r.rejections);
+    if (!entries.length) rej.append(el("tr", {}, el("td", {colspan: 2}, "none")));
+    entries.forEach(([k, v]) => rej.append(el("tr", {}, el("td", {}, k), el("td", {class: "num"}, v))));
+    rej.append(el("tr", {}, el("th", {}, "Contracts examined"), el("th", {class: "num"}, r.contracts_seen)));
+  }
+  const sym = $("symbols");
+  sym.replaceChildren(el("tr", {}, ["Symbol", "Price", "SMA20", "SMA50", "Realized vol", "Status"].map((h) => el("th", {}, h))));
+  if (r) Object.values(r.symbols).forEach((i) => sym.append(el("tr", {},
+    el("td", {}, i.symbol), el("td", {class: "num"}, num(i.price)), el("td", {class: "num"}, num(i.sma_fast)),
+    el("td", {class: "num"}, num(i.sma_slow)), el("td", {class: "num"}, pct(i.realized_vol)), el("td", {}, i.status || "-"))));
+
+  if (s.positions !== null) {
+    const pt = $("positions");
+    pt.replaceChildren(el("tr", {}, ["Opened", "Position", "Entry", "Qty", "Max loss", "Now", "Status", "", ""].map((h) => el("th", {}, h))));
+    const open = s.positions.filter((p) => !p.closed);
+    if (!open.length) pt.append(el("tr", {}, el("td", {colspan: 9}, "No logged trades. Use \"I entered this\" on an idea after you place it in Fidelity.")));
+    open.forEach((p) => {
+      const cls = "st-" + String(p.status).split(" ")[0];
+      pt.append(el("tr", {},
+        el("td", {}, when(p.opened_at)),
+        el("td", {}, `${p.underlying} ${p.strategy.replace(/_/g, " ")} ${p.expiration} ` + p.legs.map((l) => l.strike).join("/")),
+        el("td", {class: "num"}, num(p.entry)), el("td", {class: "num"}, p.contracts),
+        el("td", {class: "num"}, money(p.max_loss)), el("td", {class: "num"}, num(p.last_price)),
+        el("td", {class: cls}, p.status), el("td", {}, p.status_detail || ""),
+        el("td", {}, el("button", {type: "button", onclick: async () => {
+          if (!confirm("Mark this logged trade as closed? (This only updates the log; close it yourself in Fidelity.)")) return;
+          const r = await post("/api/positions/close", {id: p.id});
+          if (!r.ok) toast("Error", r.data.error || "failed");
+          poll();
+        }}, "Mark closed"))));
+    });
+  }
+
+  const ul = $("alerts");
+  ul.replaceChildren();
+  const rec = (s.recent_alerts || []).slice().reverse();
+  if (!rec.length) ul.append(el("li", {}, "No alerts yet."));
+  rec.forEach((a) => ul.append(el("li", {}, el("time", {}, when(a.time)), el("b", {}, a.title), " - ", a.body)));
+}
+
+function render(s) {
+  renderBanners(s);
+  renderStatus(s);
+  const r = s.result;
+  renderList("errors", r ? r.errors : []);
+  renderList("notes", r ? r.notes : []);
+  renderIdeas(s);
+  renderTables(s);
+}
+
+async function poll() {
+  try {
+    const r = await fetch("/api/state?after=" + (lastAlertId || 0), {credentials: "same-origin"});
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    state = await r.json();
+    const fresh = state.alerts || [];
+    if (lastAlertId === null) {
+      lastAlertId = fresh.length ? fresh[fresh.length - 1].id : 0;
+      // first load: show the newest few as toasts only
+      fresh.slice(-3).forEach((a) => toast((state.synthetic ? "[SYNTHETIC] " : "") + a.title, a.body));
+    } else {
+      fresh.forEach(popup);
+      if (fresh.length) lastAlertId = fresh[fresh.length - 1].id;
+    }
+    render(state);
+  } catch (e) {
+    $("status").replaceChildren(el("div", {}, "Cannot reach the local server: " + e.message));
+  }
+}
+
+$("refresh-btn").addEventListener("click", async () => {
+  const r = await post("/api/refresh", {});
+  if (!r.ok) toast("Refresh", r.data.message || r.data.error || ("HTTP " + r.status));
+  poll();
+});
+
+function updateNotifyButton() {
+  const b = $("notify-btn");
+  if (!("Notification" in window)) { b.textContent = "Pop-ups unsupported"; b.disabled = true; return; }
+  if (Notification.permission === "granted") { b.textContent = "Pop-ups on"; b.disabled = true; }
+  else if (Notification.permission === "denied") { b.textContent = "Pop-ups blocked in browser"; b.disabled = true; }
+}
+$("notify-btn").addEventListener("click", async () => {
+  if (!("Notification" in window)) return;
+  await Notification.requestPermission();
+  updateNotifyButton();
+});
+updateNotifyButton();
+
+poll();
+setInterval(poll, 5000);
