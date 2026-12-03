@@ -225,6 +225,48 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual(res.ideas, [])
         self.assertEqual(res.rejections.get(F.F_HELD), 1)
 
+    def test_score_weights_from_settings(self):
+        # only delta counts: delta 0.45 vs the 0.475 middle of 0.35-0.60 -> 0.8 -> 80
+        w0 = dict(w_trend=0, w_vol_edge=0, w_payoff=0, w_liquidity=0, w_dte=0, w_market=0)
+        res = scan(FakeProvider([cheap()]), w_delta=10, **w0)
+        self.assertEqual(res.ideas[0].score, 80.0)
+        self.assertEqual({k for k, w in res.ideas[0].score_weights.items() if w}, {"delta"})
+        self.assertIn("market", res.ideas[0].score_parts)
+
+    def test_market_and_sector_alignment(self):
+        p = FakeProvider([cheap(sym="AAPL", symbol="A")])
+        w0 = dict(w_trend=0, w_vol_edge=0, w_payoff=0, w_liquidity=0, w_dte=0, w_delta=0)
+        res = scan(p, symbols=["AAPL"], etfs=[], w_market=10, **w0)
+        idea = res.ideas[0]
+        self.assertEqual(idea.market["label"], "with you")          # SPY and XLK up, call idea
+        self.assertEqual(idea.score, 100.0)
+        self.assertEqual(idea.market["sector"], "XLK")
+        self.assertEqual(res.market["tone"], "Leaning bullish")
+        self.assertEqual([i["symbol"] for i in res.market["indices"]], ["SPY", "QQQ", "IWM"])
+        self.assertEqual(res.market["indices"][0]["trend"], "up")
+
+    def test_news_attached_but_not_scored(self):
+        p = FakeProvider([cheap()])
+        p.news = lambda sym, n, days, today: [{"headline": "h", "url": "", "published": None, "source": ""}]
+        res = scan(p)
+        self.assertEqual(res.ideas[0].news[0]["headline"], "h")
+        p2 = FakeProvider([cheap()])
+
+        def boom(*a):
+            raise DataError("402 nope")
+        p2.news = boom
+        res2 = scan(p2)
+        self.assertEqual(res2.ideas[0].score, res.ideas[0].score)
+        self.assertTrue(any("News not available" in n for n in res2.notes))
+
+    def test_held_option_symbol_blocks_spread_using_it(self):
+        long_leg = cheap(strike=600, delta=0.50, bid=3.00, ask=3.06, iv=0.15, symbol="L")
+        short_leg = cheap(strike=606, delta=0.28, bid=1.00, ask=1.04, iv=0.145, symbol="S")
+        res = run_scan(LIVE, FakeProvider([long_leg, short_leg]), FakeVix(), rules(), 0.0, now=NOW,
+                       held_keys={"L"})
+        self.assertEqual(res.ideas, [])
+        self.assertEqual(res.rejections.get(F.F_HELD), 1)
+
     def test_credit_spread_pipeline(self):
         exp_days = 30
         short = cheap(side="put", strike=580, delta=-0.15, bid=1.50, ask=1.56, days=exp_days)

@@ -87,6 +87,21 @@ candles_countback = 80
 max_credits_per_scan = 4000        # stop fetching chains past this (trial = 10,000/day; Free = 100/day)
 workers = 6                        # parallel requests (Market Data allows 50)
 
+[scoring]
+# Relative weights for the 0-100 score (scaled so they need not add to 100). Untested guesses.
+trend = 25
+vol_edge = 20
+payoff = 20
+liquidity = 15
+days_to_expiry = 10
+delta = 10
+market_alignment = 0               # S&P 500 + sector trend agree with the trade; shown either way
+
+[news]
+enabled = true                     # Market Data news (beta): 1 credit per idea per scan, cached 30 min
+items = 3
+lookback_days = 7
+
 [credit_spreads]
 enabled = false                    # optional second strategy
 min_dte = 21

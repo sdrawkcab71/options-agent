@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest import mock
 
 from scout import config
-from scout.config import RulesError, load_rules, save_settings, update_toml_text
+from scout.config import RulesError, load_rules, rules_from_dict, save_settings, settings_schema, update_toml_text
 
 REAL = Path(__file__).resolve().parent.parent / "rules.toml"
 
@@ -66,6 +66,23 @@ class SettingsTests(unittest.TestCase):
         before = self.path.stat().st_mtime_ns
         save_settings(self.path, {"universe.max_per_symbol": str(load_rules(self.path).max_per_symbol)})
         self.assertEqual(self.path.stat().st_mtime_ns, before)
+
+
+    def test_score_weights_validated(self):
+        raw = {"scoring": {"trend": 0, "vol_edge": 0, "payoff": 0, "liquidity": 0, "days_to_expiry": 0,
+                           "delta": 0, "market_alignment": 0}}
+        with self.assertRaises(RulesError):
+            rules_from_dict(raw)
+        raw["scoring"]["trend"] = -5
+        with self.assertRaises(RulesError):
+            rules_from_dict(raw)
+        raw["scoring"]["trend"] = 30
+        self.assertEqual(rules_from_dict(raw).score_weights["trend"], 30)
+
+    def test_weights_on_settings_page(self):
+        keys = {(f["section"], f["key"]) for f in settings_schema(rules_from_dict({}))}
+        self.assertIn(("scoring", "market_alignment"), keys)
+        self.assertIn(("news", "enabled"), keys)
 
 
 if __name__ == "__main__":

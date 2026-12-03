@@ -100,6 +100,10 @@ class Idea:
     breakeven: float | None = None  # underlying price at expiry
     expected_move: float | None = None   # 1 s.d. underlying move to expiry ($)
     reward_risk: float | None = None
+    score_parts: dict = field(default_factory=dict)    # each 0-1
+    score_weights: dict = field(default_factory=dict)  # relative weights used
+    market: dict = field(default_factory=dict)         # market & sector alignment
+    news: list = field(default_factory=list)           # [{headline, url, published, source}]
 
     def to_json(self) -> dict:
         d = asdict(self)
@@ -124,6 +128,7 @@ class ScanResult:
     data_as_of: datetime | None = None
     stats: FetchStats = field(default_factory=FetchStats)
     contracts_seen: int = 0
+    market: dict = field(default_factory=dict)          # snapshot: tone, breadth, indices, sectors
 
     def to_json(self) -> dict:
         return {
@@ -141,4 +146,5 @@ class ScanResult:
             "data_as_of": self.data_as_of.isoformat() if self.data_as_of else None,
             "stats": asdict(self.stats),
             "contracts_seen": self.contracts_seen,
+            "market": self.market,
         }

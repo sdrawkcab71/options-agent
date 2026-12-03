@@ -86,7 +86,26 @@ class Rules:
     max_credits_per_scan: int = 4000
     workers: int = 6
 
+    # score weights (relative; normalised so they don't need to add up to 100)
+    w_trend: float = 25.0
+    w_vol_edge: float = 20.0
+    w_payoff: float = 20.0
+    w_liquidity: float = 15.0
+    w_dte: float = 10.0
+    w_delta: float = 10.0
+    w_market: float = 0.0
+
+    news_enabled: bool = True
+    news_items: int = 3
+    news_lookback_days: int = 7
+
     credit_spreads: CreditSpreadRules = field(default_factory=CreditSpreadRules)
+
+    @property
+    def score_weights(self) -> dict[str, float]:
+        return {"trend": self.w_trend, "vol edge": self.w_vol_edge, "payoff": self.w_payoff,
+                "liquidity": self.w_liquidity, "dte": self.w_dte, "delta": self.w_delta,
+                "market": self.w_market}
 
     @property
     def max_risk_per_trade(self) -> float:
@@ -145,6 +164,16 @@ _MAP = {
     ("data", "candles_countback"): "candles_countback",
     ("data", "max_credits_per_scan"): "max_credits_per_scan",
     ("data", "workers"): "workers",
+    ("scoring", "trend"): "w_trend",
+    ("scoring", "vol_edge"): "w_vol_edge",
+    ("scoring", "payoff"): "w_payoff",
+    ("scoring", "liquidity"): "w_liquidity",
+    ("scoring", "days_to_expiry"): "w_dte",
+    ("scoring", "delta"): "w_delta",
+    ("scoring", "market_alignment"): "w_market",
+    ("news", "enabled"): "news_enabled",
+    ("news", "items"): "news_items",
+    ("news", "lookback_days"): "news_lookback_days",
 }
 
 
@@ -242,6 +271,13 @@ def validate(r: Rules) -> None:
     dr = r.chain_delta_range
     if len(dr) != 2 or not (0 < dr[0] < dr[1] < 1):
         problems.append("chain_delta_range must be [low, high] with 0 < low < high < 1")
+    weights = r.score_weights
+    if any(not (0 <= w <= 100) for w in weights.values()):
+        problems.append("score weights must each be between 0 and 100")
+    elif sum(weights.values()) <= 0:
+        problems.append("at least one score weight must be above 0")
+    if not (0 <= r.news_items <= 10) or not (1 <= r.news_lookback_days <= 30):
+        problems.append("news items must be 0-10 and lookback 1-30 days")
     cs = r.credit_spreads
     if not (0 < cs.short_delta_min <= cs.short_delta_max < 1):
         problems.append("credit spread short delta range invalid")
@@ -300,6 +336,16 @@ FIELD_INFO: dict[tuple[str, str], tuple[str, str]] = {
     ("modes", "auto_scan_minutes"): ("Auto-scan every (minutes, live)", ""),
     ("modes", "refresh_min_seconds"): ("Min seconds between scans", "30 or more (hard rule)"),
     ("modes", "watchlist_max_age_days"): ("Watchlist max data age (days)", "4 or less (hard rule)"),
+    ("scoring", "trend"): ("Trend weight", "relative weights, scaled to 100; 0 = ignore"),
+    ("scoring", "vol_edge"): ("Volatility edge weight", "cheap options (longs) / rich options (spreads)"),
+    ("scoring", "payoff"): ("Payoff weight", "breakeven vs expected move, reward/risk"),
+    ("scoring", "liquidity"): ("Liquidity weight", "tight bid/ask, open interest, volume"),
+    ("scoring", "days_to_expiry"): ("Days-to-expiry weight", "best at 30 days"),
+    ("scoring", "delta"): ("Delta weight", "best in the middle of the delta range"),
+    ("scoring", "market_alignment"): ("Market & sector alignment weight", "S&P 500 and sector ETF trend agree with the trade; 0 = shown, not scored"),
+    ("news", "enabled"): ("Show news headlines", "1 credit per idea per scan (cached 30 min)"),
+    ("news", "items"): ("Headlines per idea", "0-10"),
+    ("news", "lookback_days"): ("News lookback (days)", "1-30"),
     ("data", "chain_dte_targets"): ("Chain expirations near (days)", "comma-separated; fewer = fewer credits"),
     ("data", "chain_delta_range"): ("Chain delta range requested", "low, high; a bit wider than the rule"),
     ("data", "candles_countback"): ("Daily candles fetched", ""),
@@ -321,7 +367,7 @@ SECTION_TITLES = {
     "long_options": "Buying options", "liquidity": "Liquidity", "exits": "Exits",
     "debit_spreads": "Debit spreads", "events": "Earnings & events", "entry": "Entry",
     "vix": "VIX", "alerts": "Alerts", "modes": "Scanning", "data": "Data / credits",
-    "credit_spreads": "Credit spreads (optional)",
+    "credit_spreads": "Credit spreads (optional)", "scoring": "Score weights", "news": "News",
 }
 
 CHOICES = {("account", "risk_basis"): ["premium", "stop"]}
@@ -352,9 +398,14 @@ def _kind(value) -> str:
 _DEFAULTS = Rules()
 
 
+_SECTION_ORDER = ["universe", "account", "scoring", "news"]   # then the rest in FIELD_INFO order
+
+
 def settings_schema(rules: Rules) -> list[dict]:
     out = []
-    for (section, key), (label, help_) in FIELD_INFO.items():
+    items = sorted(FIELD_INFO.items(), key=lambda kv: (
+        _SECTION_ORDER.index(kv[0][0]) if kv[0][0] in _SECTION_ORDER else len(_SECTION_ORDER)))
+    for (section, key), (label, help_) in items:
         value = _get(rules, section, key)
         out.append({
             "section": section, "section_title": SECTION_TITLES.get(section, section),

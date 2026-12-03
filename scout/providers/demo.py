@@ -193,6 +193,20 @@ class DemoProvider:
         ev = _event_days(symbol)
         return None if ev is None else today + timedelta(days=ev)
 
+    def news(self, symbol: str, items: int, lookback_days: int, today: date) -> list[dict]:
+        """Made-up headlines, clearly labelled, with no links."""
+        self._count()
+        rng = random.Random(f"{self.seed}-{symbol}")
+        topics = ["options volume picks up", "analyst note on guidance", "sector peers move",
+                  "trading update", "conference appearance scheduled", "price target change"]
+        now = now_ny()
+        out = []
+        for k, topic in enumerate(rng.sample(topics, min(items, 3))):
+            when = now - timedelta(hours=6 + 20 * k + rng.randint(0, 5))
+            out.append({"headline": f"[SYNTHETIC] {symbol}: {topic}", "url": "",
+                        "published": when.isoformat(), "source": "demo"})
+        return out
+
     # demo VIX lives here too so it shares the scan nudges
     def vix(self, want_intraday: bool) -> VixReading:
         rng = random.Random(self.seed + self.scan_no * 31)

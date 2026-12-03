@@ -43,7 +43,7 @@ def evaluate(strategy: str, entry: float, expiration: date, current: float | Non
              today: date, rules: Rules, quote_fresh: bool) -> tuple[str, str]:
     """Return (status, explanation). `current` is the option mid (long) or the
     cost to close the spread (credit). Time exit is checked even without a quote."""
-    is_credit = strategy.endswith("credit_spread")
+    is_credit = strategy.endswith("credit_spread") or strategy.startswith("short_")
     lv = credit_levels(entry, expiration, rules) if is_credit else long_levels(entry, expiration, rules)
     if today >= lv.time_exit_date:
         return TIME_EXIT, f"close by rule: {lv.time_exit_date.isoformat()} reached"

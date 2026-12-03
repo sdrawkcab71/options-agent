@@ -101,6 +101,37 @@ hard rule are refused and nothing is written: for example, more than 10 ideas, r
 30 s, watchlist data older than 4 days, or 0DTE. You can still edit `rules.toml` in a text
 editor; the change applies on the next scan.
 
+**Score weights** (Settings > Score weights) set how much each part counts. They are
+relative: 25/20/20/15/10/10 and 50/40/40/30/20/20 give the same score. Set one to 0 to
+ignore it. **Market & sector alignment** is 0 by default: each card still shows whether
+the S&P 500 and the stock's sector ETF trend with or against the trade, but it only
+changes the score if you give it a weight (10 is a reasonable start).
+
+### My trades (trade journal)
+
+The **My trades** tab is your own record of what you actually bought. It is saved only on
+this PC in `scout_data/journal.db` (SQLite, built into Python; demo mode uses a separate
+`journal_demo.db`). Three ways to add trades:
+
+1. **I bought this** on an idea card: enter your actual fill price, contracts, date and fees.
+2. **Paste orders**: copy order lines from Fidelity (Orders or Activity & Orders), or
+   export your account history as CSV and paste it, or paste this app's order text.
+   Click **Preview** first; nothing is saved until **Save to my trades**. Opening orders
+   add trades; closing orders (Sell/Buy to Close, Expired) close the matching open trade
+   and record the realized P&L. Cancelled orders are skipped, and pasting the same orders
+   twice doesn't create duplicates. The parser is best effort: if it misreads something,
+   delete that row and use the form.
+3. **Add a trade**: a form for a single option or a 2-leg vertical spread.
+
+Open trades show days left, max loss and (live/demo mode) the current value, P&L and
+exit status. **Close** records your exit price (0 if it expired worthless); a partial
+close splits the trade. The tiles show open risk, unrealized and realized P&L and your
+win rate. **Export CSV** downloads everything. Open trades count toward your total open
+risk cap, and the scanner won't recommend options you already hold.
+
+Only single options and 2-leg vertical spreads are supported. Record assignments,
+exercises and anything more complex by hand (or keep them out of the journal).
+
 ### Run the tests
 
 ```powershell
@@ -113,8 +144,9 @@ Click **Enable pop-ups** on the page and allow notifications. If Windows Focus A
 or Do Not Disturb is on, Windows may hide them. Alerts also appear in the page.
 
 Alerts: new idea, an underlying moving 1%+ (since the first scan or the last move alert),
-a VIX regime change, and for trades you log with **I entered this**: target hit,
-stop hit, time exit, or **not monitored** when there is no fresh quote.
+a VIX regime change, and, in live and demo mode, for open trades in **My trades**: target
+hit, stop hit, time exit, or **not monitored** when there is no fresh quote. Watchlist mode
+uses delayed data, so it doesn't monitor your trades.
 
 ---
 
@@ -177,7 +209,9 @@ pick the structure by how expensive options are, avoid events, don't chase, size
    - above 2.0: premium too rich, no trade.
    The app picks the structure that fits your per-trade budget, then the higher score.
 6. **Score** (0-100): trend 25%, volatility edge 20%, payoff (breakeven vs the expected
-   move, reward/risk) 20%, liquidity 15%, days to expiry 10%, delta 10%.
+   move, reward/risk) 20%, liquidity 15%, days to expiry 10%, delta 10% by default
+   (change them in Settings). Market & sector alignment is shown but weighted 0 unless you
+   change it. News never changes the score.
 7. **Ranking:** top 10, at most 1 per name, already-logged trades skipped.
 8. **Sizing:** each idea is sized on its own at up to 5% of `account_size` ($250 on $5,000).
    The ideas are a **menu, not a portfolio**: if taking all of them would exceed the 15%
@@ -186,9 +220,20 @@ pick the structure by how expensive options are, avoid events, don't chase, size
    the natural price); take profit at +50%, stop at -35%, close by 7 days to expiry. For
    spreads these apply to the spread's value. Enter after 9:45 ET when spreads have settled.
 
-Each card shows the thesis (trend, volatility, payoff, events, liquidity, VIX), the
-breakeven and the 1-standard-deviation expected move to expiry, and, for single stocks,
-a reminder to **check Deloitte's restricted entity list**.
+Each card shows an order ticket laid out field by field (action, quantity, symbol,
+expiration, strike, call/put, order type, limit, time in force), the key numbers, the
+thesis (trend, volatility, payoff, events, liquidity, VIX), and a snapshot with the score
+bars, market & sector alignment, and up to 3 recent headlines. For single stocks it also
+reminds you to **check Deloitte's restricted entity list**.
+
+**Market today** (top of the page): market tone (S&P 500 trend plus how many scanned
+names are in up- vs downtrends), VIX, SPY / QQQ / IWM with day and 20-day change, the
+trend of the sector ETFs behind today's ideas, and your open risk.
+
+**News** comes from Market Data's news endpoint (marked beta in their docs; 1 credit per
+idea, cached 30 minutes). Whether your plan includes it is not stated in their docs and
+is **untested**; if it isn't included, the page says so and everything else works.
+Headlines are context only; read the full story before trading.
 
 Optional credit spreads (`[credit_spreads] enabled = true`): 21-45 DTE, short delta
 0.10-0.20, $5 wide, take profit at 50% of the credit, stop when the loss is 200% of the credit, close at 10 DTE.
@@ -198,6 +243,9 @@ Optional credit spreads (`[credit_spreads] enabled = true`): 21-45 DTE, short de
 - The server binds to `127.0.0.1` only, so it can't be reached from other machines.
 - POST requests need a per-run CSRF token, a matching `Origin`, JSON content type and a
   local `Host` header. Other websites can't trigger scans or log trades, and DNS rebinding is blocked.
+- News headlines and pasted order text are shown as plain text (never run as code); news
+  links open only if they are http(s). The CSV export escapes cells that start with `=`, `+`,
+  `-` or `@` so spreadsheets don't run them as formulas.
 - The token is read from the environment only, sent only in the `Authorization` header,
   and never logged or sent to the browser.
 
@@ -210,9 +258,12 @@ scout/                   the app (standard library only)
   providers/cboe_vix.py    VIX from Cboe
   providers/demo.py        SYNTHETIC data
   scanner.py filters.py sizing.py exits.py analysis.py alerts.py positions.py server.py
+  journal.py               trade journal (SQLite)
+  order_import.py          reads pasted order text / Fidelity CSV
+  sectors.py               stock -> sector ETF map for the market context
   static/                  page, script, styles
 tests/                   unit tests
-scout_data/              your logged trades (created at runtime, git-ignored)
+scout_data/              journal.db (your trades), backups (created at runtime, git-ignored)
 ```
 
 `agent.py`, `server.py` and `src/` are the older Options Agent app and are not used by Options Scout.

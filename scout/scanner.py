@@ -23,11 +23,13 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 
 from . import analysis, filters as F
+from . import sectors
 from .clock import age_minutes, days_to_expiry, is_regular_session, now_ny
 from .config import Rules
 from .exits import credit_levels, long_levels
 from .models import Idea, OptionContract, ScanResult
 from .providers.base import DataError
+from concurrent.futures import as_completed
 from .sizing import credit_spread_size, long_option_size
 
 DEMO, WATCHLIST, LIVE = "demo", "watchlist", "live"
@@ -42,6 +44,9 @@ class Candidate:
     limit: float           # debit (long / debit spread) or credit (credit spread), per share
     width: float | None    # set only for credit spreads (sizing uses width - credit)
     build: callable        # (contracts, max_loss) -> Idea
+    parts: dict | None = None   # score parts, each 0-1
+    bias: str = ""              # trend direction the trade bets on: "call" = up, "put" = down
+    market: dict | None = None  # market & sector alignment, filled after all names are scanned
 
 
 @dataclass
@@ -78,6 +83,15 @@ def fmt_exp(d) -> str:
 
 def _money(x: float) -> str:
     return f"${x:,.2f}"
+
+
+def _weighted(parts: dict, weights: dict) -> float:
+    """Weighted average of the score parts present, scaled to 0-100 (weights are relative)."""
+    keys = [k for k in parts if weights.get(k, 0) > 0]
+    total = sum(weights[k] for k in keys)
+    if total <= 0:
+        return 0.0
+    return round(100 * sum(parts[k] * weights[k] for k in keys) / total, 1)
 
 
 # ---------------------------------------------------------------------------------
@@ -166,11 +180,19 @@ def _scan_body(mode, provider, vix_source, rules, open_risk, now, today, res, co
                          f"{len(budget_hit)} name(s) were not checked ({', '.join(sorted(budget_hit)[:12])}"
                          f"{'...' if len(budget_hit) > 12 else ''}).")
 
+    # ---- market & sector context; re-score with it ---------------------------------------
+    dirs = _market_context(provider, rules, now, today, max_age, res, candidates)
+    for cand in candidates:
+        cand.market = _alignment(cand.bias, cand.symbol, dirs, res)
+        if cand.parts is not None and "market" in cand.parts:
+            cand.parts["market"] = cand.market["score"]
+            cand.score = _weighted(cand.parts, rules.score_weights)
+
     # ---- 6. rank, cap, size --------------------------------------------------------------
     candidates.sort(key=lambda c: c.score, reverse=True)
     per_symbol: Counter = Counter()
     for cand in candidates:
-        if cand.key in held_keys:
+        if cand.key in held_keys or set(cand.key.split("/")) & held_keys:
             counts[F.F_HELD] += 1
             continue
         if len(res.ideas) >= rules.max_ideas:
@@ -188,8 +210,14 @@ def _scan_body(mode, provider, vix_source, rules, open_risk, now, today, res, co
             continue
         idea = cand.build(size.contracts, size.max_loss)
         idea.risk_budget_used = round(size.contracts * size.risk_per_contract, 2)
+        idea.score = cand.score
+        idea.score_parts = {k: round(v, 2) for k, v in (cand.parts or {}).items()}
+        idea.score_weights = ({k: v for k, v in rules.score_weights.items() if k in idea.score_parts}
+                              if cand.width is None else dict(_CREDIT_WEIGHTS))
+        idea.market = cand.market or {}
         res.ideas.append(idea)
         per_symbol[cand.symbol] += 1
+    _attach_news(provider, rules, today, res)
 
     if res.ideas:
         total = sum(i.risk_budget_used for i in res.ideas)
@@ -226,8 +254,10 @@ def _prices_only(provider, rules, now, max_age, res) -> None:
 
 
 # ---------------------------------------------------------------------------------
-def _scan_symbol(sym, mode, provider, rules, now, today, max_age, vix, regime, allow_longs,
-                 counts, info, budget_hit, res) -> list[Candidate]:
+def _trend_info(sym, provider, rules, now, today, max_age, info):
+    """Price, daily closes, SMAs, realized vol and trend for one symbol (fills `info`).
+    Returns (price, s20, s50, rv, ret20, ext, side) or None without enough history.
+    Raises DataError for stale data."""
     q = provider.price(sym)
     info["price"] = q.price
     info["price_time"] = q.updated.isoformat()
@@ -238,25 +268,35 @@ def _scan_symbol(sym, mode, provider, rules, now, today, max_age, vix, regime, a
     info["price_time_dt"] = q.updated
 
     candles = provider.daily_candles(sym, rules.candles_countback)
-    closes = list(candles.closes)
-    if candles.dates and candles.dates[-1] >= today:
-        closes = closes[:-1]          # completed sessions only
-    if candles.dates and (today - candles.dates[-1]).days > rules.watchlist_max_age_days + 1:
+    closes, dates = list(candles.closes), list(candles.dates)
+    if dates and dates[-1] >= today:
+        closes, dates = closes[:-1], dates[:-1]     # completed sessions only
+    if dates and (today - dates[-1]).days > rules.watchlist_max_age_days + 1:
         info["status"] = "stale candles"
-        raise DataError(f"daily candles end {candles.dates[-1]}; skipped")
+        raise DataError(f"daily candles end {dates[-1]}; skipped")
+    prev = [c for c, d in zip(closes, dates) if d < q.updated.date()] if dates else closes
+    info["chg1d"] = (q.price / prev[-1] - 1) if prev and prev[-1] else None
     s20 = analysis.sma(closes, rules.sma_fast)
     s50 = analysis.sma(closes, rules.sma_slow)
     rv = analysis.realized_vol(closes, rules.realized_vol_days)
     info.update(sma_fast=s20, sma_slow=s50, realized_vol=rv)
     if s20 is None or s50 is None or rv is None or rv <= 0:
         info["status"] = "not enough history"
-        return []
+        return None
     ret20 = analysis.pct_change(closes, 20)
     ext = analysis.extension(q.price, s20, rv)
     info.update(ret20=ret20, extension=ext)
-
     side = analysis.direction(q.price, s20, s50)
     info["direction"] = side
+    return q, s20, s50, rv, ret20, ext, side
+
+
+def _scan_symbol(sym, mode, provider, rules, now, today, max_age, vix, regime, allow_longs,
+                 counts, info, budget_hit, res) -> list[Candidate]:
+    t = _trend_info(sym, provider, rules, now, today, max_age, info)
+    if t is None:
+        return []
+    q, s20, s50, rv, ret20, ext, side = t
     if side is None:
         info["status"] = "no clear trend"
         return []
@@ -393,9 +433,9 @@ def _score_long_parts(c, ctx, rules, dte, ratio):
         "liquidity": _liq_score([c], rules),
         "dte": _clip(1 - abs(dte - 30) / 20),
         "delta": _clip(1 - abs(abs(c.delta) - mid_d) / half),
+        "market": 0.5,          # neutral until the market/sector context is known
     }
-    w = {"trend": .25, "vol edge": .20, "payoff": .20, "liquidity": .15, "dte": .10, "delta": .10}
-    return round(100 * sum(parts[k] * w[k] for k in w), 1), parts
+    return _weighted(parts, rules.score_weights), parts
 
 
 # ---- idea builders -------------------------------------------------------------------------
@@ -468,7 +508,6 @@ def _long_candidate(c, ctx, mode, rules, today, vix, regime, ratio) -> Candidate
         f"Liquidity: bid/ask {c.spread_pct_of_mid():.1f}% of mid; open interest {c.open_interest:,}; "
         f"volume {c.volume:,}",
         _common_lines(ctx, rules, vix, regime)[1],
-        "Score parts: " + ", ".join(f"{k} {v:.2f}" for k, v in parts.items()),
     ]
 
     def build(n: int, max_loss: float) -> Idea:
@@ -491,7 +530,8 @@ def _long_candidate(c, ctx, mode, rules, today, vix, regime, ratio) -> Candidate
             reward_risk=None,
         )
 
-    return Candidate(score, c.symbol, c.underlying, f"long_{c.side}", limit, None, build)
+    return Candidate(score, c.symbol, c.underlying, f"long_{c.side}", limit, None, build,
+                     parts=parts, bias=ctx.side)
 
 
 def _best_debit_spread(long_leg, chain, ctx, mode, rules, today, now, max_age, vix, regime,
@@ -543,9 +583,9 @@ def _debit_spread_candidate(lg, sh, ctx, mode, rules, today, vix, regime, ratio)
         "dte": _clip(1 - abs(dte - 30) / 20),
         "delta": _clip(1 - abs(abs(lg.delta) - (p.min_delta + p.max_delta) / 2)
                        / max((p.max_delta - p.min_delta) / 2, 1e-6)),
+        "market": 0.5,
     }
-    w = {"trend": .25, "vol edge": .20, "payoff": .20, "liquidity": .15, "dte": .10, "delta": .10}
-    score = round(100 * sum(parts[k] * w[k] for k in w), 1)
+    score = _weighted(parts, rules.score_weights)
     lv = long_levels(debit, lg.expiration, rules)
     lv.target = round(min(lv.target, width * 0.95), 2)
     tradable = mode != WATCHLIST
@@ -564,7 +604,6 @@ def _debit_spread_candidate(lg, sh, ctx, mode, rules, today, vix, regime, ratio)
         f"Liquidity: worst leg bid/ask {worst_sp:.1f}% of mid; open interest "
         f"{min(lg.open_interest, sh.open_interest):,}; volume {min(lg.volume, sh.volume):,}",
         _common_lines(ctx, rules, vix, regime)[1],
-        "Score parts: " + ", ".join(f"{k} {v:.2f}" for k, v in parts.items()),
     ]
 
     def build(n: int, max_loss: float) -> Idea:
@@ -591,7 +630,7 @@ def _debit_spread_candidate(lg, sh, ctx, mode, rules, today, vix, regime, ratio)
         )
 
     return Candidate(score, f"{lg.symbol}/{sh.symbol}", lg.underlying, f"{lg.side}_debit_spread",
-                     debit, None, build)
+                     debit, None, build, parts=parts, bias=ctx.side)
 
 
 # ---- optional credit spreads (off by default) -------------------------------------------
@@ -656,8 +695,7 @@ def _credit_candidate(short, wing, credit, side, ctx, mode, rules, today, vix, r
         "dte": _clip(1 - abs(dte - 35) / 15),
         "trend": _trend_score(ctx),
     }
-    w = {"credit/width": 0.3, "delta": 0.15, "liquidity": 0.2, "dte": 0.1, "trend": 0.25}
-    score = round(100 * sum(parts[k] * w[k] for k in w), 1)
+    score = _weighted(parts, _CREDIT_WEIGHTS)
     strikes = f"{short.strike:g}/{wing.strike:g}"
     ev_line, ev_label = _event_line(ctx, short.expiration)
     why = _common_lines(ctx, rules, vix, regime)[:1] + [
@@ -668,7 +706,6 @@ def _credit_candidate(short, wing, credit, side, ctx, mode, rules, today, vix, r
         ev_line,
         f"Worst leg spread {worst_sp:.1f}% of mid",
         _common_lines(ctx, rules, vix, regime)[1],
-        "Score parts: " + ", ".join(f"{k} {v:.2f}" for k, v in parts.items()),
     ]
 
     def build(n: int, max_loss: float) -> Idea:
@@ -694,4 +731,110 @@ def _credit_candidate(short, wing, credit, side, ctx, mode, rules, today, vix, r
         )
 
     return Candidate(score, f"{short.symbol}/{wing.symbol}", short.underlying, f"{side}_credit_spread",
-                     credit, float(cs.width), build)
+                     credit, float(cs.width), build, parts=parts, bias=ctx.side)
+
+
+_CREDIT_WEIGHTS = {"credit/width": 30, "delta": 15, "liquidity": 20, "dte": 10, "trend": 25}
+
+
+# ---- market & sector context ------------------------------------------------------------
+_TREND_WORD = {"call": "uptrend", "put": "downtrend", None: "no clear trend"}
+
+
+def _market_context(provider, rules, now, today, max_age, res, candidates) -> dict:
+    """Trend of SPY/QQQ/IWM and of each idea's sector ETF. Reuses this scan's data;
+    fetches (price + candles, ~2 credits each) only the context symbols not in the universe."""
+    need = set(sectors.INDEX_ETFS)
+    need |= {s for c in candidates if (s := sectors.sector_for(c.symbol))}
+    context: dict[str, dict] = {}
+    for sym in sorted(need):
+        if sym in res.symbols and "direction" in res.symbols[sym]:
+            context[sym] = res.symbols[sym]
+            continue
+        if provider.stats.credits >= rules.max_credits_per_scan:
+            continue
+        info = {"symbol": sym}
+        try:
+            _trend_info(sym, provider, rules, now, today, max_age, info)
+        except DataError:
+            continue
+        info.pop("price_time_dt", None)
+        context[sym] = info
+    dirs = {s: i.get("direction") for s, i in context.items() if "direction" in i}
+
+    trended = [i.get("direction") for i in res.symbols.values() if "direction" in i]
+    up, down = trended.count("call"), trended.count("put")
+    spy = dirs.get(sectors.MARKET, "unknown")
+    if spy == "call" and up > down and up >= 1.5 * down and res.vix_regime != "high":
+        tone = "Leaning bullish"
+    elif spy == "put" and down > up and down >= 1.5 * up:
+        tone = "Leaning bearish"
+    else:
+        tone = "Mixed / choppy"
+    spy_word = _TREND_WORD.get(spy, "unknown") if spy != "unknown" else "unknown"
+    vix_txt = f"VIX {res.vix.value:.1f} ({res.vix_regime})" if res.vix else "no VIX"
+    res.market = {
+        "tone": tone,
+        "tone_detail": (f"S&P 500 (SPY) {spy_word}; {up} of {len(trended)} names in uptrends, "
+                        f"{down} in downtrends; {vix_txt}."),
+        "breadth": {"up": up, "down": down, "flat": len(trended) - up - down, "total": len(trended)},
+        "indices": [_ctx_row(s, context.get(s)) for s in sectors.INDEX_ETFS],
+        "sectors": [_ctx_row(s, context.get(s)) for s in sorted(context)
+                    if s in sectors.SECTOR_NAMES],
+    }
+    return dirs
+
+
+def _ctx_row(sym: str, info: dict | None) -> dict:
+    info = info or {}
+    d = info.get("direction", "unknown") if "direction" in info else "unknown"
+    return {"symbol": sym, "name": sectors.SECTOR_NAMES.get(sym, ""), "price": info.get("price"),
+            "chg1d": info.get("chg1d"), "ret20": info.get("ret20"),
+            "trend": {"call": "up", "put": "down", None: "flat"}.get(d, "unknown")}
+
+
+def _alignment(bias: str, sym: str, dirs: dict, res) -> dict:
+    """1 = market/sector trend agrees with the trade, 0 = against it, 0.5 = flat/unknown."""
+    want = "up" if bias == "call" else "down"
+
+    def grade(direction):
+        if direction is None or direction == "unknown":
+            return 0.5, "no clear trend" if direction is None else "unknown"
+        if direction == bias:
+            return 1.0, f"{_TREND_WORD[direction]}, with the trade"
+        return 0.0, f"{_TREND_WORD[direction]}, AGAINST the trade"
+
+    lines, grades = [], []
+    if sym != sectors.MARKET:
+        g, txt = grade(dirs.get(sectors.MARKET, "unknown"))
+        grades.append(g)
+        lines.append(f"S&P 500 (SPY): {txt}")
+    sec = sectors.sector_for(sym)
+    if sec:
+        g, txt = grade(dirs.get(sec, "unknown"))
+        grades.append(g)
+        lines.append(f"Sector {sectors.SECTOR_NAMES.get(sec, sec)} ({sec}): {txt}")
+    score = sum(grades) / len(grades) if grades else 1.0
+    return {"score": round(score, 2), "lines": lines, "sector": sec or "", "want": want,
+            "label": "with you" if score >= 0.75 else "against you" if score <= 0.25 else "mixed"}
+
+
+def _attach_news(provider, rules, today, res) -> None:
+    """A few recent headlines per idea (1 credit per symbol; providers cache). Display only:
+    news never changes the score."""
+    if not (rules.news_enabled and rules.news_items > 0 and res.ideas and hasattr(provider, "news")):
+        return
+    syms = sorted({i.underlying for i in res.ideas})
+    found, errors = {}, []
+    with ThreadPoolExecutor(max_workers=min(rules.workers, 4)) as pool:
+        futs = {pool.submit(provider.news, s, rules.news_items, rules.news_lookback_days, today): s
+                for s in syms}
+        for f in as_completed(futs):
+            try:
+                found[futs[f]] = f.result() or []
+            except DataError as e:
+                errors.append(str(e))
+    for i in res.ideas:
+        i.news = found.get(i.underlying, [])
+    if errors:
+        res.notes.append(f"News not available for {len(errors)} name(s): {errors[0]}")

@@ -119,3 +119,16 @@ class CboeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NewsParseTests(unittest.TestCase):
+    def test_parse_news_keeps_only_http_links_and_recent_items(self):
+        from datetime import date
+        from scout.providers.marketdata import parse_news
+        d = {"s": "ok", "headline": ["Good", "Bad link", "Old"],
+             "source": ["https://www.example.com/a", "javascript:alert(1)", "https://example.com/old"],
+             "publicationDate": ["1796300000", "1796300000", "1600000000"]}
+        out = parse_news(d, since=date(2026, 11, 1))
+        self.assertEqual([n["headline"] for n in out], ["Good", "Bad link"])
+        self.assertEqual(out[0]["source"], "example.com")
+        self.assertEqual(out[1]["url"], "")

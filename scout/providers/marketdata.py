@@ -16,10 +16,11 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import date
+from datetime import date, timedelta
 
 from ..clock import NY, from_epoch
 from ..models import Candles, FetchStats, OptionContract, PriceQuote
@@ -56,6 +57,8 @@ class MarketDataProvider:
         self._status_cache: dict[date, bool | None] = {}
         self._earnings_cache: dict[tuple[str, date], object] = {}
         self._earnings_blocked = False     # set after a 402: plan has no earnings data
+        self._news_cache: dict[str, tuple[float, list]] = {}
+        self._news_blocked: str | None = None
         self._lock = threading.Lock()
 
     def __repr__(self) -> str:  # never show the token
@@ -184,6 +187,25 @@ class MarketDataProvider:
         self._earnings_cache[key] = result
         return result
 
+    def news(self, symbol: str, items: int, lookback_days: int, today: date) -> list[dict]:
+        """Recent headlines (beta endpoint, 1 credit per call). Cached 30 minutes per symbol."""
+        with self._lock:
+            hit = self._news_cache.get(symbol)
+        if hit and time.monotonic() - hit[0] < 1800:
+            return hit[1][:items]
+        if self._news_blocked:
+            raise DataError(self._news_blocked)
+        try:
+            d = self._get(f"/v1/stocks/news/{urllib.parse.quote(symbol)}/", {"countback": max(items, 3)})
+        except DataError as e:
+            if "402" in str(e):
+                self._news_blocked = "news is not included in your Market Data plan (402)"
+            raise
+        out = parse_news(d, today - timedelta(days=lookback_days)) if d else []
+        with self._lock:
+            self._news_cache[symbol] = (time.monotonic(), out)
+        return out[:items]
+
     def market_open(self, day: date) -> bool | None:
         if day in self._status_cache:
             return self._status_cache[day]
@@ -232,6 +254,32 @@ def parse_chain(d: dict) -> list[OptionContract]:
             updated=from_epoch(col("updated", i)),
             underlying_price=_f(col("underlyingPrice", i)),
         ))
+    return out
+
+
+def parse_news(d: dict, since: date) -> list[dict]:
+    """Market Data news arrays -> [{headline, url, published, source}], newest first.
+    Only http(s) links are kept; text is shown as plain text in the page."""
+    heads = d.get("headline") or []
+    srcs = d.get("source") or []
+    pubs = d.get("publicationDate") or []
+    out = []
+    for i, h in enumerate(heads):
+        if not h:
+            continue
+        url = str(srcs[i]) if i < len(srcs) and srcs[i] else ""
+        if not url.lower().startswith(("https://", "http://")):
+            url = ""
+        try:
+            when = from_epoch(int(float(pubs[i]))) if i < len(pubs) and pubs[i] not in (None, "") else None
+        except (TypeError, ValueError):
+            when = None
+        if when is not None and when.date() < since:
+            continue
+        out.append({"headline": str(h)[:300], "url": url,
+                    "published": when.isoformat() if when else None,
+                    "source": urllib.parse.urlparse(url).netloc.removeprefix("www.") if url else ""})
+    out.sort(key=lambda n: n["published"] or "", reverse=True)
     return out
 
 

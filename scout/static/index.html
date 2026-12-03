@@ -9,62 +9,130 @@
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
-<header>
+<header class="topbar">
   <div class="brand">Options Scout <span id="mode-pill" class="pill"></span></div>
+  <div id="scan-meta" class="scan-meta"></div>
   <div class="actions">
-    <button id="settings-btn" type="button">Settings</button>
-    <button id="notify-btn" type="button">Enable pop-ups</button>
+    <button id="notify-btn" type="button" class="ghost">Enable pop-ups</button>
+    <button id="settings-btn" type="button" class="ghost">Settings</button>
     <button id="refresh-btn" type="button" class="primary">Refresh</button>
   </div>
 </header>
 
 <div id="mode-banner" class="banner"></div>
-<div class="banner warn" id="compliance">
-  <strong>Before any trade:</strong> complete Deloitte independence checks and pre-clearance.
-</div>
-<div class="banner muted">
-  Research only. Nothing here places orders or connects to a broker; you enter trades yourself in Fidelity.
-  <strong>Ideas are not financial advice.</strong> Options can lose 100% of the premium paid.
+<div class="compliance">
+  <span><b>Before any trade:</b> complete Deloitte independence checks and pre-clearance.</span>
+  <span>Research only: ideas are <b>not financial advice</b>. Nothing here places orders; you enter trades yourself in Fidelity. Options can lose 100% of what you pay.</span>
 </div>
 
 <main>
-  <section id="settings" class="settings hidden" aria-label="Settings">
+  <section id="settings" class="panel settings hidden" aria-label="Settings">
     <div class="settings-head">
       <h2>Settings <small>saved to rules.toml; every value is an untested guess</small></h2>
       <div>
         <button id="settings-save" type="button" class="primary">Save</button>
         <button id="settings-save-scan" type="button">Save &amp; rescan</button>
-        <button id="settings-close" type="button">Close</button>
+        <button id="settings-close" type="button" class="ghost">Close</button>
       </div>
     </div>
     <div id="settings-msg" class="box hidden"></div>
     <div id="settings-summary" class="settings-summary"></div>
     <form id="settings-form" autocomplete="off"></form>
   </section>
-  <section class="status" id="status"></section>
+
+  <section aria-label="Market today">
+    <div class="section-title"><h2>Market today</h2><span id="market-tone-detail" class="muted"></span></div>
+    <div id="market" class="tiles"></div>
+    <div id="sectors" class="chips"></div>
+  </section>
+
   <section id="errors" class="box error hidden"></section>
   <section id="notes" class="box note hidden"></section>
 
-  <h2 id="ideas-title">Ideas</h2>
-  <div id="ideas"></div>
+  <nav class="tabs" role="tablist">
+    <button type="button" role="tab" data-tab="ideas" class="tab active">Ideas <span id="tab-ideas-n" class="count"></span></button>
+    <button type="button" role="tab" data-tab="trades" class="tab">My trades <span id="tab-trades-n" class="count"></span></button>
+    <button type="button" role="tab" data-tab="details" class="tab">Scan details</button>
+    <button type="button" role="tab" data-tab="alerts" class="tab">Alerts <span id="tab-alerts-n" class="count"></span></button>
+  </nav>
 
-  <section id="positions-section">
-    <h2>Trades I entered (log only)</h2>
-    <table id="positions"></table>
+  <section id="tab-ideas" class="tabpane">
+    <div id="ideas-head" class="section-title"><h2 id="ideas-title">Ideas</h2><span class="muted">Never padded: fewer is fine, zero is fine.</span></div>
+    <div id="glance"></div>
+    <div id="ideas"></div>
   </section>
 
-  <details class="panel">
-    <summary>Filter rejections (this scan)</summary>
-    <table id="rejections"></table>
-  </details>
-  <details class="panel">
-    <summary>All names scanned: trend, volatility, events</summary>
-    <table id="symbols"></table>
-  </details>
+  <section id="tab-trades" class="tabpane hidden">
+    <div class="section-title"><h2>My trades</h2>
+      <span class="muted">Saved only on this PC (scout_data folder). <a id="export-link" href="/api/trades/export.csv" download>Export CSV</a></span>
+    </div>
+    <div id="trade-stats" class="tiles"></div>
+    <div id="monitor-note" class="box note hidden"></div>
+    <h3>Open</h3>
+    <div class="table-wrap"><table id="open-trades" class="trades"></table></div>
+    <h3>Closed</h3>
+    <div class="table-wrap"><table id="closed-trades" class="trades"></table></div>
 
+    <div class="add-grid">
+      <div class="panel">
+        <h3>Paste orders</h3>
+        <p class="muted small">Paste order lines from Fidelity (Orders / Activity), a Fidelity account-history CSV,
+          or this app's order text. You'll see a preview first. Opening orders add trades; closing orders close
+          the matching open trade. Pasting the same thing twice is safe (duplicates are skipped).</p>
+        <textarea id="import-text" rows="7" placeholder="e.g. Buy To Open 3 Contracts AVGO Jan 08 2027 $22.50 Put  Filled at $0.65  12/03/2026"></textarea>
+        <div class="row">
+          <button id="import-preview" type="button">Preview</button>
+          <button id="import-save" type="button" class="primary">Save to my trades</button>
+          <span id="import-msg" class="muted"></span>
+        </div>
+        <ul id="import-results" class="import-results"></ul>
+      </div>
+      <div class="panel">
+        <h3>Add a trade</h3>
+        <form id="add-form" class="add-form" autocomplete="off">
+          <label>Date opened <input name="opened_on" type="date"></label>
+          <label>Symbol <input name="underlying" type="text" placeholder="AVGO" maxlength="10" required></label>
+          <label>Expiration <input name="expiration" type="date" required></label>
+          <label>Type
+            <select name="kind">
+              <option value="single">Single option</option>
+              <option value="spread">Vertical spread (2 legs)</option>
+            </select>
+          </label>
+          <label>Action
+            <select name="action">
+              <option value="BUY">Buy to Open</option>
+              <option value="SELL">Sell to Open</option>
+            </select>
+          </label>
+          <label>Call / Put
+            <select name="side">
+              <option value="call">Call</option>
+              <option value="put">Put</option>
+            </select>
+          </label>
+          <label>Strike <input name="strike" type="number" step="0.5" min="0" required></label>
+          <label class="spread-only hidden">Second strike (opposite action) <input name="strike2" type="number" step="0.5" min="0"></label>
+          <label>Contracts <input name="contracts" type="number" step="1" min="1" value="1" required></label>
+          <label><span id="price-label">Price per share (what you paid)</span> <input name="price" type="number" step="0.01" min="0" required></label>
+          <label>Fees ($) <input name="fees" type="number" step="0.01" min="0" value="0"></label>
+          <label class="wide">Notes <input name="notes" type="text" maxlength="500" placeholder="optional"></label>
+          <div class="row wide"><button type="submit" class="primary">Add to my trades</button><span id="add-msg" class="muted"></span></div>
+        </form>
+      </div>
+    </div>
+  </section>
 
-  <section>
-    <h2>Alerts</h2>
+  <section id="tab-details" class="tabpane hidden">
+    <div class="section-title"><h2>Scan details</h2><span id="status" class="muted"></span></div>
+    <h3>Filter rejections (this scan)</h3>
+    <div class="table-wrap"><table id="rejections"></table></div>
+    <h3>All names scanned: trend, volatility, events</h3>
+    <div class="table-wrap"><table id="symbols"></table></div>
+  </section>
+
+  <section id="tab-alerts" class="tabpane hidden">
+    <div class="section-title"><h2>Alerts</h2><span class="muted">New ideas, 1%+ moves, VIX regime changes, and exits on your open trades (live/demo).</span></div>
     <ul id="alerts" class="alerts"></ul>
   </section>
 </main>

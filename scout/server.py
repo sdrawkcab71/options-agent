@@ -16,6 +16,7 @@ import threading
 import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from datetime import date
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -23,12 +24,14 @@ from . import alerts as alerts_mod
 from . import exits
 from .clock import is_regular_session, now_ny
 from .config import DATA_DIR, Rules, RulesError, load_rules, save_settings, settings_schema
-from .positions import PositionStore, check_position
+from .journal import JournalError, JournalStore
+from .order_import import parse_orders
+from .positions import check_position
 from .scanner import DEMO, LIVE, WATCHLIST, max_age_for, run_scan
 
 HOST = "127.0.0.1"
 STATIC = Path(__file__).resolve().parent / "static"
-MAX_BODY = 10_000
+MAX_BODY = 200_000          # pasted order history can be long
 
 
 class App:
@@ -48,10 +51,11 @@ class App:
         self.last_scan_mono: float | None = None
         self.last_auto_mono: float | None = None
         self.scanning = False
-        self.positions = None
-        if mode != WATCHLIST:
-            name = "positions_demo.json" if mode == DEMO else "positions_live.json"
-            self.positions = PositionStore(DATA_DIR / name)
+        # Trade journal (SQLite). Demo trades are kept apart from real ones.
+        # Watchlist and live share the real journal: it records your actual fills.
+        db = "journal_demo.db" if mode == DEMO else "journal.db"
+        legacy = DATA_DIR / ("positions_demo.json" if mode == DEMO else "positions_live.json")
+        self.journal = JournalStore(DATA_DIR / db, legacy_json=legacy)
 
     # ---- scanning ---------------------------------------------------------------
     def refresh_wait(self) -> float:
@@ -80,8 +84,8 @@ class App:
                     self.rules_error = None
                 except (RulesError, OSError, ValueError) as e:
                     self.rules_error = f"rules.toml not reloaded, using previous rules: {e}"
-                open_risk = self.positions.open_risk() if self.positions else 0.0
-                held = {p["idea_key"] for p in self.positions.open_positions()} if self.positions else set()
+                open_risk = self.journal.open_risk()
+                held = self.journal.held_keys()
                 res = run_scan(self.mode, self.provider, self.vix_source, self.rules, open_risk,
                                held_keys=held)
                 if self.rules_error:
@@ -90,7 +94,7 @@ class App:
                 ran = res.vix_regime is not None or bool(res.symbols)
                 alerts_mod.scan_alerts(self.alerts, res, self.rules.underlying_move_pct,
                                        price_alerts=(self.mode != WATCHLIST))
-                if self.positions and ran:
+                if self.mode != WATCHLIST and ran:      # no price alerts on delayed data
                     self._monitor_positions()
                 self.result = res
         except Exception as e:  # never crash the server on a bad scan
@@ -102,9 +106,9 @@ class App:
 
     def _monitor_positions(self) -> None:
         max_age = max_age_for(self.mode, self.rules)
-        for pos in self.positions.open_positions():
+        for pos in self.journal.open_positions():
             status, detail, price = check_position(pos, self.provider, self.rules, max_age)
-            prev = self.positions.update_status(pos["id"], status, detail, price)
+            prev = self.journal.update_status(pos["id"], status, detail, price)
             if status != prev and status in (exits.TARGET, exits.STOP, exits.TIME_EXIT, exits.NOT_MONITORED):
                 self.alerts.add("position", f"{status}: {pos['underlying']} {pos['strategy'].replace('_', ' ')}",
                                 f"{detail} (entry {pos['entry']:.2f}, {pos['contracts']} contract(s))")
@@ -141,8 +145,10 @@ class App:
             "result": res.to_json() if res else None,
             "alerts": self.alerts.since(after_id),
             "recent_alerts": self.alerts.recent(),
-            "positions": self.positions.all() if self.positions else None,
-            "open_risk": round(self.positions.open_risk(), 2) if self.positions else 0,
+            "trades": self.journal.all(),
+            "journal": self.journal.stats(),
+            "monitored": self.mode != WATCHLIST,
+            "open_risk": self.journal.open_risk(),
             "rules": {
                 "account_size": r.account_size,
                 "max_risk_per_trade": r.max_risk_per_trade,
@@ -152,6 +158,7 @@ class App:
                 "max_ideas": r.max_ideas,
                 "credit_spreads": r.credit_spreads.enabled,
                 "target_pct": r.target_pct, "stop_pct": r.stop_pct, "time_exit_dte": r.time_exit_dte,
+                "score_weights": r.score_weights,
             },
         }
 
@@ -216,6 +223,9 @@ def make_handler(app: App):
                 self._send(200, f.read_bytes(), ctype + "; charset=utf-8")
             elif url.path == "/api/settings":
                 self._json(200, {"fields": settings_schema(app.rules)})
+            elif url.path == "/api/trades/export.csv":
+                self._send(200, app.journal.export_csv().encode("utf-8-sig"), "text/csv; charset=utf-8",
+                           {"Content-Disposition": 'attachment; filename="options-scout-trades.csv"'})
             elif url.path == "/api/state":
                 try:
                     after = int(parse_qs(url.query).get("after", ["0"])[0])
@@ -270,24 +280,21 @@ def make_handler(app: App):
                 self._json(200 if ok else 429, {"ok": ok, "message": msg},
                            None if ok else {"Retry-After": str(int(app.refresh_wait()) + 1)})
             elif path == "/api/positions":
-                if app.positions is None:
-                    self._json(400, {"error": "Position logging is off in watchlist mode."})
-                    return
                 idea = app.find_idea(str(body.get("idea_key", "")))
                 if idea is None:
                     self._json(404, {"error": "That idea is no longer in the current scan."})
                     return
-                if not idea.get("tradable", True):
-                    self._json(400, {"error": "Watchlist ideas cannot be logged."})
-                    return
                 try:
-                    fill = float(body.get("fill_price"))
-                    n = int(body.get("contracts"))
-                    pos = app.positions.add_from_idea(idea, fill, n, app.rules)
+                    pos = app.journal.add_from_idea(
+                        idea, float(body.get("fill_price")), int(body.get("contracts")), app.rules,
+                        opened_on=_day(body.get("opened_on")), fees=float(body.get("fees") or 0),
+                        notes=str(body.get("notes") or ""))
                 except (TypeError, ValueError) as e:
                     self._json(400, {"error": f"bad input: {e}"})
                     return
                 self._json(200, {"ok": True, "position": pos})
+            elif path.startswith("/api/trades/"):
+                self._trades(path.rsplit("/", 1)[-1], body)
             elif path == "/api/settings":
                 values = body.get("values")
                 if not isinstance(values, dict) or len(values) > 100:
@@ -310,19 +317,74 @@ def make_handler(app: App):
                 else:
                     msg += " Applies on the next scan."
                 self._json(200, {"ok": True, "message": msg, "fields": settings_schema(app.rules)})
-            elif path == "/api/positions/close":
-                if app.positions is None or not app.positions.close(str(body.get("id", ""))):
-                    self._json(404, {"error": "no such open position"})
-                    return
-                self._json(200, {"ok": True})
             else:
                 self._json(404, {"error": "not found"})
+
+        def _trades(self, action: str, body: dict):
+            j = app.journal
+            try:
+                if action == "add":
+                    legs = body.get("legs")
+                    if not isinstance(legs, list) or not 1 <= len(legs) <= 2:
+                        raise ValueError("one or two legs")
+                    exp = _day(body.get("expiration"))
+                    if exp is None:
+                        raise ValueError("expiration date is required")
+                    t = j.add_trade(underlying=str(body.get("underlying", "")), expiration=exp,
+                                    legs=[{"action": str(l.get("action", "")).upper(), "side": str(l.get("side", "")),
+                                           "strike": float(l.get("strike"))} for l in legs],
+                                    contracts=int(body.get("contracts")), entry=float(body.get("price")),
+                                    rules=app.rules, opened_on=_day(body.get("opened_on")), source="manual",
+                                    fees=float(body.get("fees") or 0), notes=str(body.get("notes") or ""))
+                    self._json(200, {"ok": True, "trade": t})
+                elif action == "close":
+                    price = body.get("exit_price")
+                    qty = body.get("contracts")
+                    t = j.close(str(body.get("id", "")), None if price in (None, "") else float(price),
+                                _day(body.get("closed_on")), float(body.get("fees") or 0),
+                                None if qty in (None, "") else int(qty))
+                    if t is None:
+                        self._json(404, {"error": "no such open trade"})
+                    else:
+                        self._json(200, {"ok": True, "trade": t})
+                elif action == "delete":
+                    ok = j.delete(str(body.get("id", "")))
+                    self._json(200 if ok else 404, {"ok": ok} if ok else {"error": "no such trade"})
+                elif action == "notes":
+                    ok = j.update_notes(str(body.get("id", "")), str(body.get("notes", "")))
+                    self._json(200 if ok else 404, {"ok": ok} if ok else {"error": "no such trade"})
+                elif action == "import":
+                    orders = parse_orders(str(body.get("text", "")))
+                    if not orders:
+                        self._json(200, {"ok": True, "results": [], "message":
+                                         "No option orders found in that text."})
+                        return
+                    commit = bool(body.get("commit"))
+                    results = j.import_orders(orders, app.rules, commit=commit)
+                    n = sum(r["status"] in ("open", "close") for r in results)
+                    msg = (f"Saved {n} of {len(results)}." if commit else
+                           f"Preview: {n} of {len(results)} will be saved. Nothing saved yet.")
+                    self._json(200, {"ok": True, "results": results, "committed": commit, "message": msg})
+                else:
+                    self._json(404, {"error": "not found"})
+            except (JournalError, TypeError, ValueError, KeyError) as e:
+                self._json(400, {"error": f"bad input: {e}"})
 
         def do_OPTIONS(self):
             # No CORS: refuse preflights so other sites can never send JSON POSTs.
             self._json(403, {"error": "CORS not allowed"})
 
     return Handler
+
+
+def _day(v) -> date | None:
+    """'YYYY-MM-DD' -> date; empty -> None (today is used)."""
+    if v in (None, ""):
+        return None
+    d = date.fromisoformat(str(v)[:10])
+    if not (2000 <= d.year <= 2100):
+        raise ValueError("date out of range")
+    return d
 
 
 def serve(app: App, open_browser: bool = True) -> None:

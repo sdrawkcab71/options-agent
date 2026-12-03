@@ -29,8 +29,9 @@ hand in Fidelity. The app is research only.
 
 - `--demo`: synthetic data, no account needed. Labelled SYNTHETIC everywhere.
 - `--watchlist`: delayed data (max 4 days old). Scans at startup and on Refresh.
-  Output is "areas to look at", **not tradable prices**. No position logging,
-  no price alerts.
+  Output is "areas to look at", **not tradable prices**. No price alerts and no
+  position monitoring. The trade journal still works (the user records actual
+  Fidelity fills; changed at the user's request 2026-12-03).
 - Default (live): real-time data, US market hours only, auto-scan every 15
   minutes plus Refresh.
 - Refresh button: at most one scan every 30 seconds (enforced server-side).
@@ -72,10 +73,25 @@ hand in Fidelity. The app is research only.
 
 ## Screen
 
-Each idea shows: exact order text, limit price, contracts, max loss, target,
-stop, days to expiry, delta, IV/realized, score, and why it was picked.
-The page also shows the data timestamp, errors, and how many contracts each
-filter rejected.
+Each idea shows: an order ticket (action, quantity, symbol, expiration, strike,
+call/put in separate boxes; order type, limit, time in force), max loss, target,
+stop, days to expiry, delta, IV/realized, why it was picked, and a snapshot:
+score bars per part, market & sector alignment (SPY + sector ETF trend) and
+recent news headlines (display only; news never changes the score).
+The page also shows a market snapshot (tone, VIX, SPY/QQQ/IWM, sectors), the data
+timestamp, errors, and how many contracts each filter rejected.
+
+## Trade journal ("My trades")
+
+- SQLite at `scout_data/journal.db` (demo: `journal_demo.db`), stdlib `sqlite3`.
+  Local only: never commit it, never send it anywhere (personal, compliance-sensitive).
+- Trades come from "I bought this" on an idea, the manual form, or pasted order text /
+  Fidelity CSV (`scout/order_import.py`, always previewed; duplicates skipped).
+  Closing orders close the matching open trade (same symbol, expiry, sides and strikes).
+- Open risk from the journal counts toward the total open risk cap; open legs are not
+  recommended again.
+- Score weights live in `[scoring]` (relative, normalised); `market_alignment` defaults
+  to 0 (shown, not scored).
 
 ## Alerts (browser pop-ups)
 
@@ -105,6 +121,8 @@ filter rejected.
   204 = cache miss (mode=cached only). 404 with `no_data` = nothing for that symbol.
 - Credits: `X-Api-Ratelimit-Consumed/Remaining/Limit/Reset` headers. Option chain =
   1 credit per contract returned with prices. Daily limits reset 9:30 AM ET.
+- News: `/v1/stocks/news/{symbol}/` (beta), 1 credit per call, parallel arrays `headline`,
+  `source` (URL), `publicationDate` (unix seconds). Plan eligibility not stated in the docs.
 - Free (100/day) and trial plans (Starter Trial 10,000/day) get only the last closed
   session; `mode=live` returns 402. Starter = 15-min delayed options; Trader = real-time.
 - One IP at a time: a new IP gets 403 for ~5 minutes.

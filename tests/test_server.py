@@ -139,10 +139,42 @@ class ServerTests(unittest.TestCase):
                                {"idea_key": idea["key"], "fill_price": idea["limit_price"], "contracts": 1}, h)
             self.assertEqual(s, 200, b)
             pos = json.loads(b)["position"]
-            s, _, _ = self.req("POST", "/api/positions/close", {"id": pos["id"]}, h)
-            self.assertEqual(s, 200)
+            s, b, _ = self.req("POST", "/api/trades/close", {"id": pos["id"], "exit_price": 0}, h)
+            self.assertEqual(s, 200, b)
+            self.assertTrue(json.loads(b)["trade"]["closed"])
         s, _, _ = self.req("POST", "/api/positions", {"idea_key": "nope", "fill_price": 1, "contracts": 1}, h)
         self.assertEqual(s, 404)
+
+    def test_trade_journal_routes(self):
+        h = self.good_headers()
+        trade = {"underlying": "aapl", "expiration": "2027-01-15", "contracts": 2, "price": 1.25,
+                 "legs": [{"action": "BUY", "side": "call", "strike": 200}], "notes": "=cmd|' /C calc'!A0"}
+        # CSRF still required on the new routes
+        bad = dict(h)
+        bad.pop("X-CSRF-Token")
+        self.assertEqual(self.req("POST", "/api/trades/add", trade, bad)[0], 403)
+        s, b, _ = self.req("POST", "/api/trades/add", trade, h)
+        self.assertEqual(s, 200, b)
+        t = json.loads(b)["trade"]
+        self.assertEqual((t["underlying"], t["strategy"], t["max_loss"]), ("AAPL", "long_call", 250.0))
+        # paste: preview saves nothing, save closes the trade
+        text = "Sell To Close 2 Contracts AAPL Jan 15 2027 $200 Call Filled at $2.00"
+        s, b, _ = self.req("POST", "/api/trades/import", {"text": text, "commit": False}, h)
+        self.assertEqual(json.loads(b)["results"][0]["status"], "close")
+        self.assertFalse(self.app.journal.get(t["id"])["closed"])
+        s, b, _ = self.req("POST", "/api/trades/import", {"text": text, "commit": True}, h)
+        self.assertEqual(s, 200, b)
+        self.assertEqual(self.app.journal.get(t["id"])["pnl"], 150.0)
+        # export: CSV download, formula-looking notes neutralised
+        s, b, hdr = self.req("GET", "/api/trades/export.csv")
+        self.assertEqual(s, 200)
+        self.assertIn("text/csv", hdr["Content-Type"])
+        self.assertIn("'=cmd", b.decode("utf-8-sig"))
+        s, b, _ = self.req("POST", "/api/trades/delete", {"id": t["id"]}, h)
+        self.assertEqual(s, 200, b)
+        self.assertIsNone(self.app.journal.get(t["id"]))
+        s, b, _ = self.req("POST", "/api/trades/add", dict(trade, legs=[]), h)
+        self.assertEqual(s, 400)
 
 
 if __name__ == "__main__":
