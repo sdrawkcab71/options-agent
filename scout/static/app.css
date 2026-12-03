@@ -84,3 +84,27 @@ footer { text-align: center; color: var(--muted); font-size: 12px; padding: 16px
 details.panel { background: var(--card); border: 1px solid var(--line); border-radius: 8px; margin-top: 16px; }
 details.panel summary { cursor: pointer; padding: 10px 14px; font-weight: 600; }
 details.panel table { border: 0; border-top: 1px solid var(--line); border-radius: 0; }
+
+/* order ticket */
+.ticket { border: 1px solid #c9d3e3; background: #f7f9fc; border-radius: 8px; padding: 8px 10px 10px; margin: 10px 0 6px; }
+.ticket.watch { background: #fffbea; border-color: var(--warn-line); }
+.ticket-head { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: baseline; margin-bottom: 6px; font-size: 13px; }
+.ticket-head span { color: var(--muted); }
+.ticket-head .hint { margin-left: auto; font-size: 11px; }
+.trow { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+.tf { flex: 1 1 110px; min-width: 96px; }
+.tl { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; margin-bottom: 2px; }
+.tv { background: #fff; border: 1px solid #c9d3e3; border-radius: 6px; padding: 6px 9px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tv[title] { cursor: copy; }
+.tv[title]:hover { border-color: var(--accent); }
+.tv.big { font-size: 17px; }
+.tv.small { color: var(--muted); }
+.tv.price { color: var(--accent); }
+.tv.loss { color: var(--bad); }
+.tv.buy { color: var(--good); } .tv.sell { color: var(--bad); }
+.tv.cp { font-size: 17px; text-align: center; color: #fff; }
+.tv.cp.call { background: var(--good); border-color: var(--good); }
+.tv.cp.put { background: var(--bad); border-color: var(--bad); }
+.trow + .trow { border-top: 1px dashed #d5dce8; padding-top: 6px; }
+.tf:has(.tv.small) { flex: 0 0 48px; min-width: 48px; }
+.order code { font-size: 12px; }

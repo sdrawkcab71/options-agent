@@ -111,6 +111,54 @@ function renderList(id, items) {
   if (items && items.length) box.append(el("ul", {}, items.map((t) => el("li", {}, t))));
 }
 
+// ---------- order ticket: one box per field, in the order a broker ticket asks for them ----------
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+function expiryText(iso) {
+  const [y, m, d] = iso.split("-").map(Number);   // no Date(): avoids a time-zone day shift
+  return `${MONTHS[m - 1]} ${String(d).padStart(2, "0")} ${y}`;
+}
+function copyable(text, what) {
+  return {title: "Click to copy", onclick: () => {
+    if (navigator.clipboard) navigator.clipboard.writeText(String(text)).then(() => toast("Copied " + what, String(text)));
+  }};
+}
+function tField(label, value, cls, copyText) {
+  const v = el("div", Object.assign({class: "tv " + (cls || "")}, copyText !== undefined ? copyable(copyText, label.toLowerCase()) : {}), value);
+  return el("div", {class: "tf"}, el("div", {class: "tl"}, label), v);
+}
+function orderTicket(idea, s) {
+  const watch = !idea.tradable;
+  const isCredit = idea.strategy.endsWith("credit_spread");
+  const isSpread = idea.strategy.includes("spread");
+  const exp = expiryText(idea.expiration);
+  const ticket = el("div", {class: "ticket" + (watch ? " watch" : "")});
+  ticket.append(el("div", {class: "ticket-head"},
+    el("b", {}, watch ? "Order ticket (reference only: delayed data, not a tradable price)" : "Order ticket"),
+    el("span", {}, isSpread ? "Trade type: multi-leg option (2 legs, same expiration)" : "Trade type: single option"),
+    el("span", {class: "hint"}, "Click any value to copy it")));
+  const legRow = (l, n) => el("div", {class: "trow"},
+    isSpread ? tField("Leg", String(n + 1), "small") : null,
+    tField("Action", l.action === "BUY" ? "Buy To Open" : "Sell To Open", l.action === "BUY" ? "buy" : "sell"),
+    tField("Quantity", String(idea.contracts), "big", idea.contracts),
+    tField("Symbol", idea.underlying, "big", idea.underlying),
+    tField("Expiration", exp, "big", exp),
+    tField("Strike", Number(l.strike).toFixed(2), "big", Number(l.strike).toFixed(2)),
+    tField("Call / Put", l.side === "call" ? "CALL" : "PUT", "cp " + l.side),
+  );
+  idea.legs.forEach((l, n) => ticket.append(legRow(l, n)));
+  const limit = num(idea.limit_price);
+  ticket.append(el("div", {class: "trow"},
+    tField("Order type", isSpread ? (isCredit ? "Net Credit (limit)" : "Net Debit (limit)") : "Limit"),
+    tField(watch ? "Limit price (reference)" : (isSpread ? (isCredit ? "Limit credit" : "Limit debit") : "Limit price"),
+      "$" + limit, "big price", limit),
+    idea.max_entry !== null && idea.max_entry !== undefined && !isCredit
+      ? tField("Don't pay above", "$" + num(idea.max_entry), "") : null,
+    tField("Time in force", "Day"),
+    tField("Est. cost / max loss", money(idea.max_loss), "loss"),
+  ));
+  return ticket;
+}
+
 function ideaCard(idea, s) {
   const synthetic = s.synthetic;
   const watch = !idea.tradable;
@@ -128,11 +176,12 @@ function ideaCard(idea, s) {
         unverified ? el("span", {class: "tag nfa"}, "Earnings date not verified") : null,
         el("span", {class: "tag nfa"}, "Not financial advice")),
       el("div", {class: "score", title: "0-100, heuristic; untested"}, "Score " + num(idea.score, 1))),
+    orderTicket(idea, s),
     el("div", {class: "order"},
       el("code", {}, idea.order_text),
       idea.tradable ? el("button", {type: "button", onclick: () => {
         navigator.clipboard && navigator.clipboard.writeText(idea.order_text).then(() => toast("Copied", "Order text copied. Enter it yourself in Fidelity."));
-      }}, "Copy") : null),
+      }}, "Copy text") : null),
   );
   const isCredit = idea.strategy.endsWith("credit_spread");
   const isSpread = idea.strategy.includes("spread");
@@ -157,7 +206,7 @@ function ideaCard(idea, s) {
   cell("Bid/ask spread", num(idea.spread_pct, 1) + "% of mid");
   cell("Open int. / volume", `${(idea.open_interest || 0).toLocaleString()} / ${(idea.volume || 0).toLocaleString()}`);
   cell("Quote time", when(idea.quote_time));
-  cell("Legs", legs, "wide");
+  cell("Option symbols", legs, "wide");
   card.append(grid);
   card.append(el("h4", {}, "Thesis"), el("ul", {class: "why"}, idea.why.map((w) => el("li", {}, w))));
   if (idea.timing && idea.timing.length) card.append(el("h4", {}, "Timing & exits"), el("ul", {class: "why"}, idea.timing.map((w) => el("li", {}, w))));
