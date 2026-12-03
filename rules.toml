@@ -3,7 +3,7 @@
 
 [universe]
 symbols = ["SPY", "QQQ", "IWM"]   # SPX later
-max_ideas = 5                      # never padded: fewer is fine, zero is fine
+max_ideas = 3                      # never padded: fewer is fine, zero is fine
 max_per_symbol = 2
 
 [account]
